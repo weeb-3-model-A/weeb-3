@@ -5,12 +5,12 @@
     "origin": "https://weeb-3-model-a.github.io",
     "apps": {
       "moderator": {
-        "root": "ee35e4b16dc7d9a02b302e5900b2bfdef722cbcf6dfe87dec767abe29d8bdf6b",
+        "root": "5ad1de1bdecdb6986aedacc25b5a0f8ba0cc6f4a0db1cbc6a73bdf65e5dd2835",
         "assets": [
           [
             "index.html",
-            811077,
-            "6d6a9050e237bf0a8f0bbac343af4f0119254f0e4e885ab865927d4abe7fbfcf"
+            826365,
+            "3d314f2de9491e2d30da73e938a9b5d405fa31040b83101025998a51c357a1c3"
           ],
           [
             "MODERATION_GUIDELINES.md",
@@ -58,7 +58,7 @@
     "404.html": "7a75052980ff6b3d97239739e1c8b99e4a7956d0e0af1ba64f08c5ef3b902031",
     "service.js": "74962b90b547cfc3e256af8d23cc0f7a9d28db283cbcf010b78be2d9f4080ebe",
     "worker.js": "135163b7f89d9d8bc954b53aaef83d65ed006ca164f6f71d0032c86531d9b422",
-    "weeb_3_bg.wasm": "3c67eab8cc05d6f82f8383ba922f9b02c13a2f880a9e687e919b1a72216bae6f",
+    "weeb_3_bg.wasm": "673f94a1ae1d1fbe155b35f0be5509dff95faf534caac972b883e142b7b1530b",
     "weeb_3.js": "0919bba24594219ceecf40f14ff48a388c4ee35df8c50bbfd25c5088773f510b",
     "snippets/web3-0742d85b024bb6f5/inline0.js": "e0bb201521f4b8f1376499755278783ad46f4cc7a86bc803fef2dc5b6d264ba9",
     "snippets/weeb_3-03f860286800ffdb/src/moderator_host.js": "1e68c7b4a857dec604904d08c6222de6862e38a522a5a58328b0292e48508305",
