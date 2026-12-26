@@ -133,10 +133,20 @@
                     width: 100%;
                 }
             }
+            #viewerTools, #viewerToolsLabel { display: none; }
+            #weeb3InterfaceRoot:has(#resultField iframe[title="Swarm Publish"]) {
+                padding: 0;
+                & #viewerTools { display: inline-block; margin: .75rem .5rem .75rem 1rem; }
+                & #viewerToolsLabel { display: inline-block; cursor: pointer; font: 500 14px system-ui; }
+                & #resultField iframe[title="Swarm Publish"] { display: block; height: calc(100dvh - 3rem); border: none; }
+                &:has(#viewerTools:not(:checked)) > :is(#head, section, #logsBar),
+                &:has(#viewerTools:not(:checked)) #resultField > :not(iframe) { display: none; }
+            }
         </style>
     </head>
     <body>
         <div id="weeb3InterfaceRoot">
+            <input type="checkbox" id="viewerTools"><label id="viewerToolsLabel" for="viewerTools">Weeb-3 tools &amp; network activity</label>
             <div id="head">
                 <h3 id="jpBrand" lang="ja">ウィーブ3</h3>
                 <div id="headRows">
