@@ -20,12 +20,12 @@
         ]
       },
       "publisher": {
-        "root": "af9acdf94abc8c77f8d5807143ccfb85f8a2d8ed99444e00b94792dfb7965df3",
+        "root": "2095c4c3ea097fe9522e775d19d4600f00d6e589b6d7ab37cd3b2f7b643be3f8",
         "assets": [
           [
             "index.html",
-            915727,
-            "f38e4f008419f667b98fb34296b5a543f4df3bd02b92cbff3c13d32e7c819ac2"
+            985582,
+            "74a888204cecfc3757ec2ff426d42a132693e7672f3c579386efcb45406a211a"
           ],
           [
             "MODERATION_GUIDELINES.md",
@@ -52,13 +52,13 @@
     }
   },
   "files": {
-    "index.html": "d914172ea0bbaae0ad61222b9e67068b2da9ccefa70f914fb259a8444833e535",
+    "index.html": "7cb1e90e11d7388a389643c8ac1ed97d832bbaec97674e721b2173b74c5abb76",
     ".nojekyll": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "LICENSE": "dbcebad61666da297172cd59b3f364c22f8f02f17082f047f93cf6c5b9e65904",
     "404.html": "7a75052980ff6b3d97239739e1c8b99e4a7956d0e0af1ba64f08c5ef3b902031",
     "service.js": "74962b90b547cfc3e256af8d23cc0f7a9d28db283cbcf010b78be2d9f4080ebe",
     "worker.js": "135163b7f89d9d8bc954b53aaef83d65ed006ca164f6f71d0032c86531d9b422",
-    "weeb_3_bg.wasm": "2cf33b25d968576e6221200b78a74033f48a71acf1fed812346188f76457d63b",
+    "weeb_3_bg.wasm": "67a7e6c55d150977030f3145a006f140e46db06f6be0d4edfeec66ac0f6241e2",
     "weeb_3.js": "0919bba24594219ceecf40f14ff48a388c4ee35df8c50bbfd25c5088773f510b",
     "snippets/web3-0742d85b024bb6f5/inline0.js": "e0bb201521f4b8f1376499755278783ad46f4cc7a86bc803fef2dc5b6d264ba9",
     "snippets/weeb_3-03f860286800ffdb/src/moderator_host.js": "1e68c7b4a857dec604904d08c6222de6862e38a522a5a58328b0292e48508305",

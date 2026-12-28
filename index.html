@@ -139,8 +139,18 @@
                 & #viewerTools { display: inline-block; margin: .75rem .5rem .75rem 1rem; }
                 & #viewerToolsLabel { display: inline-block; cursor: pointer; font: 500 14px system-ui; }
                 & #resultField iframe[title="Swarm Publish"] { display: block; height: calc(100dvh - 3rem); border: none; }
-                &:has(#viewerTools:not(:checked)) > :is(#head, section, #logsBar),
-                &:has(#viewerTools:not(:checked)) #resultField > :not(iframe) { display: none; }
+                /* Let the toggle take its actual height, including at text zoom. */
+                &:has(#viewerTools:not(:checked)) {
+                    display: grid;
+                    grid-template: auto minmax(0, 1fr) / auto minmax(0, 1fr);
+                    min-height: 0;
+                    height: 100dvh;
+                    & > :is(#head, section, #logsBar, br), & #resultField > :not(iframe) { display: none; }
+                    & #viewerTools { align-self: center; }
+                    & #viewerToolsLabel { align-content: center; min-height: 2.75rem; overflow-wrap: anywhere; }
+                    & #resultField { grid-column: 1 / -1; min-height: 0; }
+                    & #resultField iframe[title="Swarm Publish"] { height: 100%; }
+                }
             }
         </style>
     </head>
