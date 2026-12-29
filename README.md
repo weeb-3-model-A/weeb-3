@@ -46,11 +46,9 @@ Review the complete file list, runtime manifest, origin and app pins before
 publishing. A source commit alone does not update the viewer. The optional native
 development server expects local TLS files in `static/`. Keep these out of Git.
 
-## Source baseline
+## Upstream development files
 
-The first test-free source tree corresponds to the runtime on
-[gh-pages at 1997bbf](https://github.com/weeb-3-model-A/weeb-3/tree/1997bbfafd30078177d6ae966db77389379d35a5).
-The original build included test source in its build ID calculation. Removing
-that source also shifts Rust source locations in manifest_upload.rs. This changes
-the Wasm digest and the worker build URL. Keep the published manifest with its
-original runtime. Generate a new manifest for any release from this source.
+The original Rust tests live in `src/` and `tests/`. Two suites read the upstream
+Haxe and npm packaging instructions at their original paths. Both jobs in
+`.github/workflows/plain.yml` are disabled. The Haxe helper omits automatic Git
+operations. Use the pinned viewer instructions above for this distribution.

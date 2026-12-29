@@ -1746,3 +1746,129 @@ fn navigate_to_bzz_url(src: &str) {
         let _ = location.assign(src);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn complete_cached_windows_supply_hls_bytes_without_another_retrieval() {
+        let metadata = BzzMetadata {
+            data_reference: vec![0x91; 32], size: MEDIA_STORAGE_WINDOW_BYTES + 3,
+            mime: String::new(), etag: String::new(), path: String::new(), target_count: 1,
+        };
+        let identity = metadata_identity("cached-hls", &metadata);
+        let first = Bytes::from(vec![0xa7; MEDIA_STORAGE_WINDOW_BYTES as usize]);
+        let tail = Bytes::from_static(b"end");
+        let first_key = window_key(&identity, metadata.size, 0, MEDIA_STORAGE_WINDOW_BYTES - 1);
+        let tail_key = window_key(&identity, metadata.size, MEDIA_STORAGE_WINDOW_BYTES, metadata.size - 1);
+        let mut cache = FetchCache::default();
+        cache.remember_range(first_key, first.clone(), "", 0);
+        assert!(!cache.prefer_cached_windows(&identity, metadata.size));
+        cache.remember_range(tail_key.clone(), tail.slice(..2), "", 0);
+        assert!(!cache.prefer_cached_windows(&identity, metadata.size));
+        cache.remember_range(tail_key, tail, "", 0);
+        assert!(cache.prefer_cached_windows(&identity, metadata.size));
+        assert!(!cache.prefer_cached_windows("another-reference", metadata.size));
+        assert!(!cache.prefer_cached_windows(&identity, metadata.size + 1));
+        let old_cache = FETCH_CACHE.with_borrow_mut(|stored| std::mem::replace(stored, cache));
+        let node = crate::Weeb3WorkerRuntime::new().inner;
+        let current = || true;
+        let body = async_std::future::timeout(Duration::from_secs(1), read_cached_range(
+            &node, "cached-hls", &metadata, 0, metadata.size - 1, 0, Some(&current),
+        )).await.expect("cached bytes must not wait for network work").unwrap();
+        assert_eq!(&body[..first.len()], first.as_ref());
+        assert_eq!(&body[first.len()..], b"end");
+        assert!(node.range_port.1.is_empty());
+        FETCH_CACHE.with_borrow_mut(|cache| {
+            assert_eq!(cache.ranges.len(), 2);
+            cache.clear_completed_ranges();
+            assert!(!cache.prefer_cached_windows(&identity, metadata.size));
+            *cache = old_cache;
+        });
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn metadata_cache_hits_and_replacement_preserve_the_entry_limit_and_recency() {
+        let metadata = BzzMetadata {
+            data_reference: vec![0; 32],
+            mime: "video/mp4".into(),
+            size: 10,
+            etag: "metadata-cache".into(),
+            path: String::new(),
+            target_count: 1,
+        };
+        let mut cache = FetchCache::default();
+        for index in 0..METADATA_CACHE_MAX_ENTRIES {
+            cache.remember_metadata(index.to_string(), metadata.clone());
+        }
+        assert!(cache.metadata("0").is_some());
+        let mut replacement = metadata.clone();
+        replacement.size = 20;
+        cache.remember_metadata("1".into(), replacement);
+        cache.remember_metadata("next".into(), metadata);
+        assert_eq!(cache.metadata.len(), METADATA_CACHE_MAX_ENTRIES);
+        assert!(cache.metadata("0").is_some());
+        assert_eq!(cache.metadata("1").unwrap().size, 20);
+        assert!(cache.metadata("2").is_none());
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn range_cache_preserves_recency_byte_accounting_and_invalidation() {
+        let previous = AUXILIARY_MEDIA_CACHE_BYTES
+            .with(|bytes| bytes.replace(media_cache_max_bytes().saturating_sub(6)));
+        let mut cache = FetchCache::default();
+        let first = Bytes::from_static(b"aa");
+        cache.remember_range("one|0".into(), first.clone(), "", 0);
+        cache.remember_range("two|0".into(), Bytes::from_static(b"bbb"), "", 0);
+        assert_eq!(cache.range("one|0").unwrap().as_ptr(), first.as_ptr());
+        cache.remember_range("three|0".into(), Bytes::from_static(b"cc"), "", 0);
+        assert_eq!(cache.range_bytes, 4);
+        assert!(cache.range("two|0").is_none());
+
+        cache.remember_range("one|0".into(), Bytes::from_static(b"new"), "", 0);
+        assert_eq!(cache.range_bytes, 5);
+        cache
+            .media_states
+            .insert("media".into(), MediaState::new(3));
+        cache.remember_range("one|0".into(), Bytes::from_static(b"x"), "media", 2);
+        assert_eq!(cache.range("one|0").unwrap().as_ref(), b"new");
+        cache.remember_range("one|0".into(), first, "media", 3);
+        assert_eq!(cache.range_bytes, 4);
+        cache.forget_reference_ranges("one");
+        assert!(cache.range("one|0").is_none());
+        assert_eq!(cache.range_bytes, 2);
+        cache.clear_completed_ranges();
+        assert_eq!(
+            (cache.range_bytes, cache.ranges.len(), cache.epoch),
+            (0, 0, 1)
+        );
+        AUXILIARY_MEDIA_CACHE_BYTES.with(|bytes| bytes.set(previous));
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn first_unaligned_nonzero_range_advances_prefetch() {
+        let resource = "nonzero-prefetch-start";
+        let metadata = BzzMetadata {
+            data_reference: vec![0; 32],
+            mime: "video/mp4".into(),
+            size: 32 * MIB_BYTES,
+            etag: resource.into(),
+            path: resource.into(),
+            target_count: 1,
+        };
+        let start = 10 * MIB_BYTES + 1;
+        let end = start + MEDIA_STARTUP_RESPONSE_BYTES - 1;
+        let range = begin_media_range(resource, &metadata, start);
+        let key = media_state_key(resource, &metadata);
+        for (start, end) in [
+            (start, end),
+            range_storage_window_for_start(end + 1, metadata.size),
+        ] {
+            with_current_media_state(&key, range.generation, |state| {
+                state.mark_complete(start, end);
+            });
+            assert_eq!(media_high_water_end(&key, range.generation), Some(end));
+        }
+    }
+}

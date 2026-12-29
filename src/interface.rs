@@ -643,3 +643,7 @@ pub(crate) async fn mount_interface_with_generation(
 
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../tests/support/interface_visibility.rs"]
+mod visibility_tests;

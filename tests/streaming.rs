@@ -1,0 +1,1597 @@
+#![allow(dead_code)]
+
+#[path = "../src/feed.rs"]
+mod feed;
+#[path = "../src/retrieval_conventions.rs"]
+mod retrieval_conventions;
+#[path = "../src/stream_conventions.rs"]
+mod stream_conventions;
+#[path = "../src/stream_hls.rs"]
+mod stream_hls;
+
+mod network_profile {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum NetworkMode {
+        Testnet,
+        Mainnet,
+    }
+}
+
+#[path = "../src/nav.rs"]
+mod nav;
+#[path = "support/source.rs"]
+pub mod source;
+
+mod hls_minimal {
+    use crate::{
+        stream_conventions::HlsStart,
+        stream_hls::{
+            HLS_LIVE_STARTUP_BUFFER_SECONDS, HlsPlaylist, HlsTailFailure,
+            history_indices, hls_payload_mime, hls_progressive_foreground_transition, is_hls_manifest,
+        },
+    };
+
+    const PLAYER: &str = include_str!("../src/stream_hls/player.rs");
+    const RUNTIME: &str = include_str!("../src/stream_hls/runtime.rs");
+
+    const REFERENCES: [&str; 8] = [
+        "1111111111111111111111111111111111111111111111111111111111111111",
+        "2222222222222222222222222222222222222222222222222222222222222222",
+        "3333333333333333333333333333333333333333333333333333333333333333",
+        "4444444444444444444444444444444444444444444444444444444444444444",
+        "5555555555555555555555555555555555555555555555555555555555555555",
+        "6666666666666666666666666666666666666666666666666666666666666666",
+        "7777777777777777777777777777777777777777777777777777777777777777",
+        "8888888888888888888888888888888888888888888888888888888888888888",
+    ];
+
+    fn playlist(count: usize, finalized: bool) -> Vec<u8> {
+        let mut body = String::from(
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n",
+        );
+        for reference in REFERENCES.iter().take(count) {
+            body.push_str(&format!("#EXTINF:4.166667,\n{reference}\n"));
+        }
+        if finalized {
+            body.push_str("#EXT-X-ENDLIST\n");
+        }
+        body.into_bytes()
+    }
+
+    fn window(sequence: u64, references: &[&str]) -> HlsPlaylist {
+        let mut body =
+            format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{sequence}\n");
+        for reference in references {
+            body.push_str(&format!("#EXTINF:4.0,\n{reference}\n"));
+        }
+        HlsPlaylist::parse(body.as_bytes()).unwrap()
+    }
+
+    fn parsed_playlist(count: usize, finalized: bool) -> HlsPlaylist {
+        HlsPlaylist::parse(&playlist(count, finalized)).unwrap()
+    }
+
+    fn render(playlist: &HlsPlaylist, start: HlsStart) -> String {
+        String::from_utf8(playlist.render("/weeb-3/hls/bytes", start)).unwrap()
+    }
+
+    #[test]
+    fn live_plan_starts_at_a_segment_with_at_least_sixteen_seconds() {
+        assert_eq!(HLS_LIVE_STARTUP_BUFFER_SECONDS, 16.0);
+        let parsed = parsed_playlist(6, false);
+        let plan = parsed.startup_plan(HlsStart::Live).unwrap();
+        assert_eq!(plan.bootstrap_position, 0.0);
+        assert!(plan.codec_bootstrap);
+        assert!((plan.play_position - 8.333334).abs() < 0.000_01);
+        assert!((plan.runway_end - 25.000002).abs() < 0.000_01);
+        assert!((plan.duration - parsed.duration()).abs() < 0.000_01);
+        assert!(
+            !window(4, &REFERENCES[..4])
+                .startup_plan(HlsStart::Live)
+                .unwrap()
+                .codec_bootstrap
+        );
+    }
+
+    #[test]
+    fn anchored_live_runway_uses_seconds_and_never_waits_for_successors() {
+        let mut parsed = window(0, &REFERENCES);
+        parsed.segments = parsed.segments.iter().cloned().cycle().take(64).collect();
+        for (duration, tail) in [(0.5, 0.5), (1.0, 1.0), (2.0, 2.0), (2.0, 0.5),
+            (4.0, 4.0), (4.166667, 4.166667), (20.0, 20.0)] {
+            for segment in &mut parsed.segments {
+                segment.duration = duration;
+            }
+            parsed.segments[47].duration = tail;
+            let (plan, first) = parsed.anchored_startup_plan(47, REFERENCES[7]).unwrap();
+            let segment_start = parsed.segments[..first].iter().map(|segment| segment.duration).sum::<f64>();
+            assert!((plan.runway_end - (47.0 * duration + tail)).abs() < 0.000_01);
+            assert_eq!(plan.play_position, segment_start);
+            let runway = plan.runway_end - plan.play_position;
+            assert!(runway >= 16.0 - 0.000_01 && runway < 16.0 + parsed.segments[first].duration);
+        }
+        assert!(parsed.anchored_startup_plan(3, REFERENCES[4]).is_none());
+        parsed.segments.truncate(8);
+        for segment in &mut parsed.segments { segment.duration = 2.0; }
+        parsed.segments[6].gap = true;
+        let (short, first) = parsed.anchored_startup_plan(7, REFERENCES[7]).unwrap();
+        assert_eq!((first, short.play_position, short.runway_end), (7, 14.0, 16.0));
+    }
+
+    #[test]
+    fn live_prefetch_selection_does_not_walk_the_accumulated_history() {
+        let mut parsed = window(0, &REFERENCES);
+        parsed.segments = vec![parsed.segments[0].clone(); 100_000];
+        let inspected = std::cell::Cell::new(0);
+        let anchor = parsed.segments.len() - 1;
+        let (first, last) = parsed.live_runway(anchor, |position| {
+            inspected.set(inspected.get() + 1);
+            !parsed.segments[position].gap
+        }).unwrap();
+        assert_eq!(last, anchor);
+        assert_eq!(parsed.segments[first..=last].iter().map(|segment| segment.duration).sum::<f64>(), 16.0);
+        assert!(inspected.get() < 8, "prefetch admission must inspect only its runway");
+    }
+
+    #[test]
+    fn beginning_plan_primes_three_seconds_of_the_first_segment() {
+        let parsed = parsed_playlist(6, false);
+        let plan = parsed.startup_plan(HlsStart::Beginning).unwrap();
+        assert_eq!(plan.bootstrap_position, 0.0);
+        assert!(!plan.codec_bootstrap);
+        assert_eq!(plan.play_position, 0.0);
+        assert_eq!(plan.runway_end, 3.0);
+        assert!((plan.duration - parsed.duration()).abs() < 0.000_01);
+        for seconds in [0.5, 1.0, 2.0, 2.99, 3.0, 3.01, 4.166667] {
+            let mut short = parsed.clone();
+            short.segments[0].duration = seconds;
+            assert_eq!(short.startup_plan(HlsStart::Beginning).unwrap().runway_end, seconds.min(3.0));
+            let mut final_segment = short.clone();
+            final_segment.segments.truncate(1);
+            final_segment.finalized = true;
+            assert_eq!(final_segment.startup_plan(HlsStart::Beginning).unwrap().runway_end, seconds.min(3.0));
+            short.segments[0].gap = true;
+            let gap = short.startup_plan(HlsStart::Beginning).unwrap();
+            assert_eq!(gap.play_position, seconds);
+            assert_eq!(gap.runway_end, seconds + 3.0);
+        }
+    }
+
+    #[test]
+    fn long_live_timeline_keeps_the_selected_end_within_the_protocol_duration() {
+        for count in [2012, 64, 1942, 2048, 4096] {
+            let mut parsed = window(0, &REFERENCES[..1]);
+            parsed.segments[0].duration = 4.166667;
+            parsed.segments = vec![parsed.segments[0].clone(); count];
+            parsed.segments[0].duration = 2.116666;
+            let plan = parsed.startup_plan(HlsStart::Live).unwrap();
+            assert_eq!(plan.runway_end, plan.duration, "{count} segments");
+        }
+    }
+
+    #[test]
+    fn commit337_foreground_transition_ignores_sequential_and_cached_backward_reads() {
+        for (previous, requested, cached, expected) in [
+            (4, 5, false, (false, 5)),
+            (5, 5, false, (false, 5)),
+            (5, 8, false, (true, 8)),
+            (5, 2, false, (true, 2)),
+            (5, 2, true, (false, 5)),
+        ] {
+            assert_eq!(hls_progressive_foreground_transition(previous, requested, cached), expected);
+        }
+    }
+
+    #[test]
+    fn recent_history_keeps_bounded_tail_without_truncating_archives() {
+        for (head, residue, first, last) in [
+            (40_960, 0, 0, 40_950),
+            (40_961, 0, 10, 40_960),
+            (100_000, 7, 59_047, 99_997),
+            (u64::MAX, 0, u64::MAX - 40_955, u64::MAX - 5),
+            (u64::MAX, 5, u64::MAX - 40_960, u64::MAX - 10),
+        ] {
+            let indices = history_indices(head, residue, true).unwrap();
+            assert_eq!(
+                (indices.len(), indices[0], indices[4_095]),
+                (4_096, first, last)
+            );
+            assert!(indices.windows(2).all(|pair| pair[1] - pair[0] == 10));
+            assert_eq!(
+                history_indices(head, residue, false),
+                (head == 40_960).then_some(indices)
+            );
+        }
+        for (head, residue) in [(0, 0), (7, 7), (1, 7)] {
+            assert!(history_indices(head, residue, true).is_none());
+            assert!(history_indices(head, residue, false).is_none());
+        }
+    }
+
+    #[test]
+    fn live_plan_offsets_include_gaps_without_bootstrapping_a_nonzero_window() {
+        let body = format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:4\n\
+             #EXTINF:1,\n{}\n#EXTINF:2,\n#EXT-X-GAP\n{}\n\
+             #EXTINF:3,\n{}\n#EXTINF:4,\n{}\n#EXTINF:5,\n{}\n",
+            REFERENCES[0], REFERENCES[1], REFERENCES[2], REFERENCES[3], REFERENCES[4]
+        );
+        let plan = HlsPlaylist::parse(body.as_bytes())
+            .unwrap()
+            .startup_plan(HlsStart::Live)
+            .unwrap();
+        assert_eq!(plan.bootstrap_position, 0.0);
+        assert!(!plan.codec_bootstrap);
+        assert_eq!(plan.play_position, 3.0);
+        assert_eq!(plan.runway_end, 15.0);
+        assert_eq!(plan.duration, 15.0);
+    }
+
+    #[test]
+    fn authenticated_tail_growth_requires_overlap_and_appends_only_new_media() {
+        let mut parsed = parsed_playlist(4, false);
+        let tail = format!(
+            "truncated\n#EXTINF:4.166667,\n{}\n#EXTINF:4.166667,\n{}\n#EXTINF:4.166667,\n{}\n",
+            REFERENCES[3], REFERENCES[4], REFERENCES[5]
+        );
+        assert_eq!(parsed.merge_tail(tail.as_bytes()), Some(2));
+        assert_eq!(parsed.segments.len(), 6);
+
+        let unrelated = "truncated\n#EXTINF:4.0,\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+        assert!(parsed.merge_tail(unrelated.as_bytes()).is_none());
+
+        let aligned = format!(
+            "#EXTINF:4.166667,\n{}\n#EXTINF:4.166667,\n{}\n",
+            REFERENCES[5], "7777777777777777777777777777777777777777777777777777777777777777"
+        );
+        assert_eq!(parsed.merge_tail(aligned.as_bytes()), Some(1));
+
+        let rewritten_overlap = format!(
+            "#EXTINF:9.0,\n{}\n#EXTINF:4.166667,\n{}\n",
+            REFERENCES[6], REFERENCES[7]
+        );
+        assert!(parsed.merge_tail(rewritten_overlap.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn active_feed_keeps_a_tentative_endlist_reloadable() {
+        let mut active = parsed_playlist(3, true);
+        assert!(active.finalized);
+        active.finalized = false;
+        assert!(!active.finalized);
+        let rendered = render(&active, HlsStart::Beginning);
+        assert!(rendered.contains("#EXT-X-PLAYLIST-TYPE:EVENT"));
+        assert!(!rendered.contains("#EXT-X-ENDLIST"));
+        assert_eq!(rendered.matches("?start=beginning&startup=1").count(), 1);
+        assert_eq!(rendered.matches("?start=beginning").count(), 3);
+
+        let next = parsed_playlist(4, true);
+        assert_eq!(active.merge_playlist(next), Some(1));
+        assert!(active.finalized);
+        active.finalized = false;
+        assert!(!active.finalized);
+    }
+
+    #[test]
+    fn rejected_playlist_does_not_mutate_the_active_target_duration() {
+        let mut parsed = parsed_playlist(3, false);
+        let unrelated = HlsPlaylist::parse(
+            b"#EXTM3U\n#EXT-X-TARGETDURATION:99\n#EXTINF:98.0,\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        )
+        .unwrap();
+        assert!(parsed.merge_playlist(unrelated).is_none());
+        assert_eq!(parsed.target_duration, 4);
+    }
+
+    #[test]
+    fn rendering_preserves_elapsed_duration_and_uses_a_time_based_live_offset() {
+        let parsed = parsed_playlist(6, false);
+        let rendered = render(&parsed, HlsStart::Live);
+        assert!(rendered.contains("#EXT-X-PLAYLIST-TYPE:EVENT"));
+        assert!(rendered.contains("#EXT-X-START:TIME-OFFSET=8.333334,PRECISE=YES"));
+        assert_eq!(rendered.matches("/weeb-3/hls/bytes/").count(), 6);
+        assert_eq!(rendered.matches("?start=live").count(), 6);
+        assert!(!rendered.contains("bootstrap=1"));
+        assert!(rendered.contains(&format!(
+            "{}/{}?start=live",
+            "/weeb-3/hls/bytes", REFERENCES[0]
+        )));
+        assert!(!rendered.contains("#EXT-X-DISCONTINUITY"));
+        assert!((parsed.duration() - 25.000002).abs() < 0.000_01);
+    }
+
+    #[test]
+    fn gapped_live_tail_keeps_elapsed_time_and_uses_the_required_manifest_version() {
+        let mut parsed = parsed_playlist(6, false);
+        let elapsed = parsed.duration();
+        parsed.segments.last_mut().unwrap().gap = true;
+        let rendered = render(&parsed, HlsStart::Live);
+        assert!(rendered.contains("#EXT-X-VERSION:8"));
+        assert_eq!(rendered.matches("#EXT-X-GAP").count(), 1);
+        assert_eq!(parsed.duration(), elapsed);
+    }
+
+    #[test]
+    fn live_tail_fallback_requires_two_strikes_from_the_exact_same_fragment() {
+        let mut failures = HlsTailFailure::default();
+        let first = REFERENCES[4];
+        let second = REFERENCES[5];
+
+        assert!(!failures.record(17, 44, first));
+        assert!(failures.record(17, 44, first));
+
+        failures.clear();
+        assert!(!failures.record(17, 44, first));
+        assert!(
+            !failures.record(18, 44, first),
+            "a new snapshot is a new strike"
+        );
+        assert!(failures.record(18, 44, first));
+
+        assert!(
+            !failures.record(18, 45, first),
+            "a new sequence resets the evidence"
+        );
+        assert!(failures.record(18, 45, first));
+
+        assert!(
+            !failures.record(18, 45, second),
+            "a new reference resets the evidence"
+        );
+        assert!(failures.record(18, 45, second));
+    }
+
+    #[test]
+    fn presentation_gap_never_mutates_authenticated_history() {
+        let canonical = parsed_playlist(6, false);
+        let authenticated = canonical.clone();
+        let elapsed = canonical.duration();
+        let failed_sequence = canonical.sequence + 4;
+        let failed_reference = canonical.segments[4].reference.clone();
+
+        let mut gaps = std::collections::HashMap::from([(failed_sequence, failed_reference)]);
+        let rendered = String::from_utf8(canonical.render_with_plan(
+            "/weeb-3/hls/bytes", HlsStart::Live, None, Some(&gaps),
+        )).unwrap();
+        assert_eq!(canonical, authenticated);
+        assert!(!canonical.segments[4].gap);
+        assert_eq!(canonical.duration(), elapsed);
+        assert!(rendered.contains("#EXT-X-VERSION:8"));
+        assert_eq!(rendered.matches("#EXT-X-GAP").count(), 1);
+
+        let mut advanced = canonical;
+        assert_eq!(
+            advanced.merge_playlist(parsed_playlist(8, false)),
+            Some(2),
+            "presentation state must not poison authenticated overlap"
+        );
+        assert!(advanced.segments.iter().all(|segment| !segment.gap));
+        let rendered = String::from_utf8(advanced.render_with_plan(
+            "/weeb-3/hls/bytes", HlsStart::Live, None, Some(&gaps),
+        )).unwrap();
+        assert_eq!(rendered.matches("#EXT-X-GAP").count(), 1);
+        assert_eq!(rendered.matches("#EXTINF:").count(), 8);
+        gaps.insert(failed_sequence, REFERENCES[7].to_string());
+        let rendered = String::from_utf8(advanced.render_with_plan(
+            "/weeb-3/hls/bytes", HlsStart::Live, None, Some(&gaps),
+        )).unwrap();
+        assert!(!rendered.contains("#EXT-X-GAP"), "gap evidence must match the authenticated reference");
+    }
+
+    #[test]
+    fn live_refresh_extends_elapsed_time_without_rebasing_playback() {
+        let mut active = parsed_playlist(6, false);
+        let initial_plan = active.startup_plan(HlsStart::Live).unwrap();
+        let initial_duration = active.duration();
+        let original_timeline = active.segments.clone();
+
+        let candidate = parsed_playlist(8, false);
+        assert_eq!(active.merge_playlist(candidate), Some(2));
+        assert_eq!(&active.segments[..6], original_timeline.as_slice());
+        assert!((active.duration() - initial_duration - 8.333334).abs() < 0.000_01);
+
+        let refreshed_plan = active.startup_plan(HlsStart::Live).unwrap();
+        assert!(
+            (refreshed_plan.play_position - initial_plan.play_position - 8.333334).abs() < 0.000_01
+        );
+        assert!((refreshed_plan.runway_end - active.duration()).abs() < 0.000_01);
+        let rendered = String::from_utf8(active.render_with_plan(
+            "/weeb-3/hls/bytes", HlsStart::Live, Some(&initial_plan), None,
+        )).unwrap();
+        assert!(rendered.contains("#EXT-X-START:TIME-OFFSET=8.333334,PRECISE=YES"));
+        assert_eq!(rendered.matches("/weeb-3/hls/bytes/").count(), 8);
+        assert!(!rendered.contains("#EXT-X-DISCONTINUITY"));
+    }
+
+    #[test]
+    fn rolling_windows_reconstruct_sequence_zero_and_reject_holes() {
+        let first = window(0, &REFERENCES[..4]);
+        let middle = window(3, &REFERENCES[3..7]);
+        let head = window(5, &REFERENCES[5..]);
+        for snapshots in [
+            vec![(5, first.clone()), (15, middle.clone())],
+            vec![(15, middle.clone()), (5, first.clone())],
+            vec![(5, first.clone()), (5, middle)],
+        ] {
+            let history = HlsPlaylist::reconstruct(snapshots, 25, head.clone(), 0).unwrap();
+            assert_eq!(history.sequence, 0);
+            assert_eq!(history.segments.len(), 8);
+            assert_eq!(history.duration(), 32.0);
+        }
+
+        let disconnected = window(5, &[REFERENCES[7]]);
+        assert!(HlsPlaylist::reconstruct(vec![(5, first)], 25, disconnected, 0).is_none());
+    }
+
+    #[test]
+    fn rolling_discontinuity_sequence_preserves_absolute_overlap_identity() {
+        let first = format!(
+            "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:5\n#EXT-X-DISCONTINUITY-SEQUENCE:4\n#EXTINF:4.0,\n{}\n#EXT-X-DISCONTINUITY\n#EXTINF:4.0,\n{}\n",
+            REFERENCES[0], REFERENCES[1]
+        );
+        let next = format!(
+            "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:6\n#EXT-X-DISCONTINUITY-SEQUENCE:5\n#EXTINF:4.0,\n{}\n#EXTINF:4.0,\n{}\n",
+            REFERENCES[1], REFERENCES[2]
+        );
+        let mut active = HlsPlaylist::parse(first.as_bytes()).unwrap();
+        assert_eq!(
+            active.merge_playlist(HlsPlaylist::parse(next.as_bytes()).unwrap()),
+            Some(1)
+        );
+
+        let wrong_epoch = next.replace("DISCONTINUITY-SEQUENCE:5", "DISCONTINUITY-SEQUENCE:4");
+        assert!(
+            active
+                .merge_playlist(HlsPlaylist::parse(wrong_epoch.as_bytes()).unwrap())
+                .is_none()
+        );
+        let tail = format!(
+            "truncated\n#EXTINF:4.0,\n{}\n#EXTINF:4.0,\n{}\n",
+            REFERENCES[2], REFERENCES[3]
+        );
+        assert_eq!(active.merge_tail(tail.as_bytes()), Some(1));
+        assert_eq!(active.segments.last().unwrap().discontinuity_sequence, 5);
+        let rendered = String::from_utf8(active.render("/hls/bytes", HlsStart::Live)).unwrap();
+        assert!(rendered.contains("#EXT-X-DISCONTINUITY-SEQUENCE:4"));
+    }
+
+    #[test]
+    fn manifest_and_payload_detection_cover_the_producer_formats() {
+        let finalized = playlist(3, true);
+        assert!(is_hls_manifest(&finalized));
+        let parsed = HlsPlaylist::parse(&finalized).unwrap();
+        assert!(parsed.finalized);
+        assert_eq!(parsed.sequence, 0);
+        let mut transport_stream = vec![0_u8; 376];
+        transport_stream[0] = 0x47;
+        transport_stream[188] = 0x47;
+        assert_eq!(hls_payload_mime(&transport_stream), "video/mp2t");
+    }
+
+    #[test]
+    fn hls_core_keeps_small_worker_boundaries_without_the_removed_policy_engines() {
+        const CORE: &str = include_str!("../src/stream_hls.rs");
+        const PAGE: &str = include_str!("../src/stream_hls/page_bridge.rs");
+        let page_lines = PAGE.lines().filter(|line| !line.trim().is_empty()).count();
+        assert!(
+            page_lines < 350,
+            "HLS page boundary grew to {page_lines} nonblank lines"
+        );
+        let worker_split_lines = [
+            include_str!("../src/stream_hls/worker_bridge.rs"),
+            include_str!("../src/stream_hls/protocol.rs"),
+        ]
+        .iter()
+        .map(|source| {
+            source
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count()
+        })
+        .sum::<usize>();
+        assert!(
+            worker_split_lines < 200,
+            "HLS worker boundary grew to {worker_split_lines} nonblank lines"
+        );
+        assert!(!RUNTIME.contains("HtmlMediaElement"));
+        assert!(!RUNTIME.contains("SharedNodeClient"));
+        let history = crate::source::between(RUNTIME, "async fn hls_history(", "async fn discover_raw_for_view(");
+        assert!(history.contains("HlsPlaylist::reconstruct(snapshots, head_index, latest, start)"));
+        assert!(!history.contains("snapshots.clone()"));
+        assert!(
+            history.find("let repairs = history_repairs(")
+                < history.find("HlsPlaylist::reconstruct(snapshots, head_index, latest, start)")
+        );
+        assert!(!RUNTIME.contains("snapshots.to_vec()"));
+        assert!(!CORE.contains("candidate.clone()).is_some()"));
+        assert!(PAGE.contains("pub(crate) async fn attach_hls_feed_player("));
+        assert!(PAGE.contains("pub(crate) async fn open_hls_feed_view("));
+        for removed in [
+            "HlsMediaPlanRegistry",
+            "HlsProgressiveRunway",
+            "SparseHistory",
+            "range lease",
+            "codec-bootstrap=",
+        ] {
+            assert!(!format!("{CORE}{PLAYER}{RUNTIME}").contains(removed));
+        }
+    }
+
+    #[test]
+    fn network_recovery_and_native_fallback_keep_the_planned_position() {
+        for needle in [
+            "RecoverNetwork(Hls, f64)",
+            "ReloadSource(Hls, String)",
+            "HardRestart(String)",
+            "const MAX_HARD_RESTARTS: u8 = 2",
+            "hard_restarts: u8",
+            "callback: Closure<dyn Fn(JsValue, JsValue)>",
+            "hls_class: JsValue",
+            "player.plan.play_position",
+            "Action::RecoverNetwork(hls, position)",
+            "hls.start_load_at(position)",
+            "finish_hls_action(id",
+            "Action::ReloadSource(hls, source) =>",
+            "hls.load_source(&source)",
+            "player.codec_bootstrap_pending = player.plan.codec_bootstrap",
+            "fn hard_restart(id: u64, message: String)",
+            "construct_hls(&player.hls_class",
+            "std::mem::replace(&mut player.hls",
+            "remove_hls_events(&player.hls",
+            "let _ = retired.destroy()",
+            "hls.attach_media(&media)",
+            "fn is_current_hls(id: u64, hls: &Hls)",
+            "return play_native(id, media, &source, plan.with_offset(0.0), restore_autoplay, intent)",
+            "media.set_src(source)",
+            "handle_native_event",
+            ".load_source(&source)",
+            "hls.attach_media(&media).and_then(|_|",
+        ] {
+            assert!(PLAYER.contains(needle), "{needle}");
+        }
+        assert!(!PLAYER.contains("missing_video_source_buffer_error"));
+        assert!(!PLAYER.contains("RestartAfterEvent"));
+        let restart = crate::source::between(PLAYER, "fn hard_restart(id: u64, message: String)", "fn begin_playback(");
+        assert!(restart.contains("player.ready.then(|| player.media.current_time())"));
+        assert!(!PLAYER.contains("SeekGate"));
+        assert!(restart.contains(".unwrap_or(player.plan.play_position)"));
+        assert!(!restart.contains("reload_position\n            .take()"));
+        assert!(restart.find("std::mem::replace") < restart.find("reload_position = None"));
+        assert!(!restart.contains("player.seek"));
+        assert!(!restart.contains("tail_failure.clear()"));
+    }
+
+    #[test]
+    fn rust_body_prefetch_uses_the_shared_range_owner_and_retires_with_the_feed() {
+        let range = crate::source::between(RUNTIME, "async fn hls_range(", "fn body_is_current(");
+        assert!(range.contains("read_cached_hls_range("));
+        assert!(range.contains("cache.borrow().get(reference, start, end)"));
+        assert!(range.find("feed.changed.listen()").unwrap() < range.find("if !current()").unwrap());
+        assert!(range.contains("future::select(read.as_mut(), changed).await"));
+
+        let install = crate::source::between(RUNTIME, "fn install_snapshot(", "async fn discover_beginning(");
+        assert!(install.find("active.playlist").unwrap() < install.find("spawn_body_runway(id)").unwrap());
+        assert!(!RUNTIME.contains("prefetch_live_startup"));
+    }
+
+    #[test]
+    fn player_requests_native_play_while_preparing_and_keeps_room_for_buffering() {
+        let suppress = PLAYER
+            .find("let restore_autoplay = suspend_autoplay(&media);")
+            .unwrap();
+        let attach = PLAYER
+            .find("hls.attach_media(&media)?")
+            .unwrap();
+        assert!(
+            suppress < attach,
+            "native play intent must be owned before MSE attach"
+        );
+        crate::source::assert_contains(PLAYER, &[
+            "let requested = media.autoplay()",
+            "media.set_autoplay(false)",
+            "media.set_autoplay(true)",
+            "playback_start_position(&player.media, &player.plan)",
+            "matches!(event, \"durationchange\" | \"seeked\" | \"canplay\")",
+            "begin_playback(media.clone(), position)",
+            "event == \"timeupdate\"",
+        ]);
+        assert!(!PLAYER.contains("Ok(_) => set_state(&media, \"playing\""));
+        crate::source::assert_contains(PLAYER, &[
+            "futures::future::join(initialize, prepared).await",
+            "if media.paused() && playback_intent(&media, None)",
+        ]);
+        assert!(!PLAYER.contains("media.set_hidden(true)"));
+        assert!(!PLAYER.contains("fn initial_live_position("));
+        assert_eq!(PLAYER.matches("media.play()").count(), 1);
+    }
+
+    #[test]
+    fn hls_seeks_use_the_media_cursor_without_a_generic_pause_gate() {
+        let events = crate::source::between(PLAYER, "const MEDIA_LIFECYCLE_EVENTS:", "];");
+        for event in [
+            "play",
+            "playing",
+            "pause",
+            "ended",
+            "timeupdate",
+            "durationchange",
+            "seeking",
+            "seeked",
+            "waiting",
+        ] {
+            assert!(events.contains(&format!("\"{event}\"")));
+        }
+        for pause_gate in ["SeekGate", "settle_seek", "HLS seek runway"] {
+            assert!(!PLAYER.contains(pause_gate));
+        }
+        let lifecycle = crate::source::between(PLAYER, "fn media_action(", "fn handle_native_event(");
+        assert!(!PLAYER.contains("enum MediaAction"));
+        crate::source::assert_contains(lifecycle, &[
+            "event == \"timeupdate\"",
+            "position + CLOCK_ADVANCE_EPSILON_SECONDS",
+            "*clock_position = Some(media.current_time())",
+            "&& !media.seeking()",
+        ]);
+        assert!(!PLAYER.contains("clock_origin"));
+    }
+
+    #[test]
+    fn codec_bootstrap_primes_from_the_first_playable_segment() {
+        const WORKER_BRIDGE: &str = include_str!("../src/stream_hls/worker_bridge.rs");
+        for needle in [
+            "hlsBufferCreated",
+            "codec_bootstrap_pending",
+            "is_main_fragment(data)",
+            "player.plan.bootstrap_position",
+            "player.plan.play_position",
+            "hlsBufferAppended",
+            "const MAX_CONSECUTIVE_MEDIA_RECOVERIES: u8 = 1",
+            "fragLoadError",
+            "fragLoadTimeOut",
+            "fragParsingError",
+            "failed_media_identity(data)",
+            "resolve_remote_tail_failure(",
+            "super::page_bridge::resolve_live_tail_failure(sequence, &reference)",
+            "player.source.clone()",
+            "Action::ReloadSource(",
+            "player.reload_position = Some(target)",
+            "fatal_recovery_action(player, error_type.as_deref(), details, restart)",
+            "if player.reload_position.is_some()",
+            "return Action::HardRestart(details)",
+            "player.consecutive_media_recoveries += 1",
+            "player.consecutive_media_recoveries = 0",
+            "\"hlsFragBuffered\" =>",
+            "player.media.set_current_time(position)",
+            "Action::Retarget(hls, media, position) =>",
+            "hls.stop_load()",
+            "let target = position + BUFFER_EPSILON_SECONDS",
+            "media.set_current_time(target)",
+            "hls.start_load_at(target)",
+        ] {
+            assert!(PLAYER.contains(needle), "{needle}");
+        }
+        assert!(!PLAYER.contains("has_video_track"));
+        assert!(WORKER_BRIDGE.contains(".record(snapshot, sequence, &reference)"));
+        crate::source::assert_contains(RUNTIME, &[
+            "pub(crate) fn live_tail_failure_identity(",
+            "pub(crate) fn install_live_tail_fallback(",
+            "let retreat = (0..failed)",
+            "const LIVE_TAIL_FALLBACK_LIMIT: usize = 4",
+            "const LIVE_TAIL_FALLBACK_WINDOW_MS: f64 = 300_000.0",
+            "active.tail_fallbacks.len() >= LIVE_TAIL_FALLBACK_LIMIT",
+            "Some(target)",
+            "presentation_gaps",
+            "active.live_startup_plan = Some(plan.clone())",
+            "playlist.render_with_plan(local_bytes_base, start, feed.live_startup_plan.as_ref(), gaps)",
+            ".take(HLS_LIVE_EDGE_SEGMENTS)",
+        ]);
+        assert!(!PLAYER.contains("internal_seek"));
+
+        let manifest = PLAYER.find("\"hlsManifestParsed\" =>").unwrap();
+        let bootstrap = PLAYER[manifest..]
+            .find("player.plan.bootstrap_position")
+            .unwrap()
+            + manifest;
+        let recovery = PLAYER[manifest..]
+            .find("player.reload_position.take()")
+            .unwrap()
+            + manifest;
+        let handoff = PLAYER
+            .find("\"hlsFragBuffered\" if player.codec_bootstrap_pending")
+            .unwrap();
+        let tail = PLAYER[handoff..].find("player.plan.play_position").unwrap() + handoff;
+        assert!(
+            manifest < recovery && recovery < bootstrap && bootstrap < handoff && handoff < tail
+        );
+
+        let reload = crate::source::between(PLAYER, "Action::ReloadSource(hls, source) =>", "Action::RecoverMedia(hls) =>");
+        assert!(reload.contains("hls.stop_load()"));
+        assert!(reload.contains("hls.load_source(&source)"));
+        assert!(!reload.contains("media.set_current_time(position)"));
+        assert!(reload.contains("finish_media_reset("));
+        assert!(!reload.contains("start_load_at"));
+
+        let lifecycle = crate::source::between(PLAYER, "fn handle_media_event(", "fn media_action(");
+        assert!(lifecycle.contains("fragment_loader(&player.hls_class, &config.unchecked_into())"));
+        assert!(!lifecycle.contains("set_current_time"));
+        assert!(lifecycle.contains("matches!(event, \"durationchange\" | \"seeked\" | \"canplay\")"));
+        assert!(lifecycle.contains("&& !player.codec_bootstrap_pending"));
+        assert!(
+            lifecycle.find("begin_playback(media.clone(), position)").unwrap()
+                < lifecycle
+                    .find("seek_hls(id, hls, media.current_time())")
+                    .unwrap()
+        );
+        let duration_retry = crate::source::between(PLAYER,
+            "if matches!(event, \"durationchange\" | \"seeked\" | \"canplay\")", "media_action(");
+        assert!(duration_retry.contains("&& !player.codec_bootstrap_pending"));
+        let ready_gate = handoff + PLAYER[handoff..].find("if !player.ready =>").unwrap();
+        let handoff_path = &PLAYER[handoff..ready_gate];
+        crate::source::assert_first_in_order(handoff_path, &[
+            "player.codec_bootstrap_pending = false",
+            "finish_buffering(player)",
+            "Action::Play(player.media.clone(), position)",
+        ]);
+        assert!(
+            handoff_path.contains("Action::Retarget(\n                        player.hls.clone()")
+        );
+        assert!(PLAYER.matches("media.set_current_time(position)").count() >= 1);
+        let play_gate = crate::source::between(PLAYER, "fn begin_playback(", "fn resume_playback(");
+        assert!(play_gate.contains("!current.is_finite()"));
+        assert!(play_gate.contains("current + BUFFER_EPSILON_SECONDS + CLOCK_ADVANCE_EPSILON_SECONDS < position"));
+    }
+
+    #[test]
+    fn live_follow_extends_history_without_moving_the_initial_start() {
+        assert!(!PLAYER.contains("lock_latest_live_plan"));
+        assert!(!PLAYER.contains("lock_live_plan().await"));
+        let install = crate::source::between(RUNTIME, "fn install_snapshot(", "async fn discover_beginning(");
+        assert!(!install.contains("changed.await"), "live startup must use published history, not wait for future segments");
+        assert!(install.contains("active.live_startup_plan = Some(plan.clone())"));
+        assert!(!PLAYER.contains("same_live_presentation"));
+    }
+
+    #[test]
+    fn exceptional_live_recovery_accepts_a_complete_buffered_alternative() {
+        let gate = crate::source::between(PLAYER, "fn player_start_position(", "fn finish_buffering(");
+        crate::source::assert_contains(gate, &[
+            "player.initial_live && player.hard_restarts == 0",
+            "let runway = player.plan.runway_end - player.plan.play_position",
+            "(0..ranges.length()).rev().find_map",
+            ".max(player.plan.play_position)",
+            ".max(player.media.current_time())",
+            "end + BUFFER_EPSILON_SECONDS >= position + runway",
+            ".then_some(position)",
+        ]);
+    }
+
+    #[test]
+    fn beginning_and_seek_extend_the_rust_owned_body_runway() {
+        assert!(PLAYER.contains("\"hlsFragLoading\" if player.codec_bootstrap_pending"));
+        assert!(!PLAYER.contains("fragment_reference("));
+
+        let successor = crate::source::between(RUNTIME, "fn prefetch_from_reference(", "\n}\n\nfn next_feed_id(");
+        crate::source::assert_contains(successor, &[
+            "active.foreground = playlist.sequence.checked_add(position as u64)",
+            "hls_progressive_foreground_transition",
+            "if follow {",
+            "spawn_body_runway(id)",
+        ]);
+        assert!(!successor.contains(".await"), "a seek must return its fragment without waiting for later media");
+        let runway = crate::source::between(RUNTIME, "fn body_runway_targets(", "fn prefetch_from_reference(");
+        assert!(runway.contains("seconds >= HLS_LIVE_STARTUP_BUFFER_SECONDS"));
+
+        let response = crate::source::between(RUNTIME, "async fn fetch_hls_body_response(", "\n}\n\nfn parse_hls_range(");
+        crate::source::assert_contains(response, &[
+            "method == \"GET\" && range.is_none()",
+            "prefetch_from_reference(&reference, cached)",
+            "if complete_body && root.as_ref()",
+            "foreground_hls_body(&client, &reference)",
+        ]);
+        assert!(!response.contains("hls_body(&client, successor, None).await"));
+        assert!(response.contains("let mime = if codec_bootstrap"));
+    }
+}
+
+mod http_range {
+    use crate::stream_conventions;
+
+    use stream_conventions::{if_none_match_matches, if_range_allows_range, parse_single_range};
+
+    #[test]
+    fn parses_closed_open_and_suffix_ranges() {
+        assert_eq!(parse_single_range(None, 100), None);
+        for (range, expected) in [
+            ("bytes=2-9", (2, 9)),
+            ("bytes=90-", (90, 99)),
+            ("bytes=-10", (90, 99)),
+            ("BYTES=-200", (0, 99)),
+            (" bytes=2-999 ", (2, 99)),
+        ] {
+            assert_eq!(parse_single_range(Some(range), 100), Some(Ok(expected)), "{range}");
+        }
+    }
+
+    #[test]
+    fn rejects_every_malformed_or_unsatisfiable_supplied_range() {
+        for range in [
+            "",
+            "items=0-1",
+            "bytes",
+            "bytes=",
+            "bytes=-",
+            "bytes=-0",
+            "bytes=0-1,4-5",
+            "bytes=100-",
+            "bytes=8-7",
+            "bytes=+1-2",
+            "bytes= 1-2",
+            "bytes=1 -2",
+            "bytes=1- 2",
+            "bytes=1-2-3",
+            "bytes=a-b",
+        ] {
+            assert_eq!(
+                parse_single_range(Some(range), 100),
+                Some(Err(())),
+                "{range}"
+            );
+        }
+        assert_eq!(parse_single_range(Some("bytes=0-0"), 0), Some(Err(())));
+    }
+
+    #[test]
+    fn conditional_entity_tags_follow_get_and_range_comparison_rules() {
+        let current = "\"weeb3-hls-v1-deadbeef\"";
+        for (tag, expected_none_match, expected_range) in [
+            (Some(current), true, true),
+            (Some("W/\"weeb3-hls-v1-deadbeef\""), true, false),
+            (Some("\"other\""), false, false),
+            (None, false, true),
+        ] {
+            assert_eq!(if_none_match_matches(tag, current), expected_none_match, "{tag:?}");
+            assert_eq!(if_range_allows_range(tag, current), expected_range, "{tag:?}");
+        }
+        assert!(if_none_match_matches(Some("\"other\", *"), current));
+        assert!(if_none_match_matches(Some("*"), ""));
+        assert!(if_none_match_matches(Some(""), " "));
+        assert!(!if_range_allows_range(
+            Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+            current
+        ));
+    }
+}
+
+mod prefetch {
+    use crate::stream_conventions;
+
+    use stream_conventions::{
+        MEDIA_CACHE_FALLBACK_BYTES, MEDIA_CACHE_HARD_MAX_BYTES, MEDIA_CACHE_MIN_BYTES,
+        MEDIA_PREFETCH_ACTIVE_HEADROOM_BYTES, MEDIA_PREFETCH_AHEAD_HARD_LIMIT_BYTES,
+        MEDIA_PREFETCH_BATCH_YIELD_MS, MEDIA_PREFETCH_MAX_PARALLEL, MEDIA_PREFETCH_STAGE_BYTES,
+        MEDIA_STARTUP_RESPONSE_BYTES, MEDIA_STORAGE_WINDOW_BYTES, MIB_BYTES,
+        media_cache_budget_bytes, media_prefetch_ahead_limit_bytes, media_prefetch_stage_targets,
+    };
+
+    #[test]
+    fn shared_constants_preserve_the_regular_media_policy() {
+        assert_eq!(MEDIA_STORAGE_WINDOW_BYTES, MIB_BYTES / 2);
+        assert_eq!(MEDIA_STARTUP_RESPONSE_BYTES, 8 * MIB_BYTES);
+        assert_eq!(
+            MEDIA_PREFETCH_ACTIVE_HEADROOM_BYTES,
+            8 * MIB_BYTES + 3 * (MIB_BYTES / 2)
+        );
+        assert_eq!(MEDIA_PREFETCH_AHEAD_HARD_LIMIT_BYTES, 96 * MIB_BYTES);
+        assert_eq!(MEDIA_CACHE_FALLBACK_BYTES, 96 * MIB_BYTES);
+        assert_eq!(MEDIA_PREFETCH_MAX_PARALLEL, 4);
+        assert_eq!(MEDIA_PREFETCH_BATCH_YIELD_MS, 25);
+        assert_eq!(
+            MEDIA_PREFETCH_STAGE_BYTES,
+            [
+                4 * MIB_BYTES,
+                4 * MIB_BYTES,
+                4 * MIB_BYTES,
+                4 * MIB_BYTES,
+                8 * MIB_BYTES,
+                8 * MIB_BYTES,
+                8 * MIB_BYTES,
+                8 * MIB_BYTES,
+                16 * MIB_BYTES,
+                32 * MIB_BYTES,
+            ]
+        );
+    }
+
+    #[test]
+    fn memory_signals_produce_a_bounded_shared_cache_budget() {
+        for (heap_mib, device_gib, expected) in [
+            (Some(160), 8.0, MEDIA_CACHE_MIN_BYTES),
+            (Some(320), 8.0, 64 * MIB_BYTES),
+            (Some(1024), 0.25, MEDIA_CACHE_HARD_MAX_BYTES),
+            (None, 0.3125, MEDIA_CACHE_MIN_BYTES),
+            (None, 0.625, 64 * MIB_BYTES),
+            (None, 2.0, MEDIA_CACHE_HARD_MAX_BYTES),
+        ] {
+            let heap = heap_mib.map(|mib| (mib * MIB_BYTES) as f64);
+            assert_eq!(media_cache_budget_bytes(heap, Some(device_gib)), expected);
+        }
+    }
+
+    #[test]
+    fn heap_signal_has_priority_and_invalid_signals_fall_through() {
+        assert_eq!(
+            media_cache_budget_bytes(Some((160 * MIB_BYTES) as f64), Some(8.0)),
+            MEDIA_CACHE_MIN_BYTES,
+            "a valid heap limit must take priority over device memory"
+        );
+        for (heap, device, expected) in [
+            (Some(f64::NAN), Some(0.625), 64 * MIB_BYTES),
+            (Some(0.0), Some(0.625), 64 * MIB_BYTES),
+            (Some(f64::INFINITY), Some(f64::NEG_INFINITY), MEDIA_CACHE_FALLBACK_BYTES),
+            (None, None, MEDIA_CACHE_FALLBACK_BYTES),
+        ] {
+            assert_eq!(media_cache_budget_bytes(heap, device), expected);
+        }
+    }
+
+    #[test]
+    fn lookahead_reserves_foreground_and_window_edge_headroom() {
+        for (budget, expected) in [
+            (32 * MIB_BYTES, 22 * MIB_BYTES + MIB_BYTES / 2),
+            (64 * MIB_BYTES, 54 * MIB_BYTES + MIB_BYTES / 2),
+            (MEDIA_CACHE_FALLBACK_BYTES, 86 * MIB_BYTES + MIB_BYTES / 2),
+            (128 * MIB_BYTES, MEDIA_PREFETCH_AHEAD_HARD_LIMIT_BYTES),
+            (MEDIA_PREFETCH_ACTIVE_HEADROOM_BYTES - 1, 0),
+        ] {
+            assert_eq!(media_prefetch_ahead_limit_bytes(budget), expected, "{budget}");
+        }
+    }
+
+    #[test]
+    fn staged_targets_are_cumulative_and_clip_once() {
+        assert_eq!(
+            media_prefetch_stage_targets(64 * MIB_BYTES),
+            [4, 8, 12, 16, 24, 32, 40, 48, 64]
+                .map(|mib| mib * MIB_BYTES)
+                .to_vec()
+        );
+        assert_eq!(
+            media_prefetch_stage_targets(96 * MIB_BYTES),
+            [4, 8, 12, 16, 24, 32, 40, 48, 64, 96]
+                .map(|mib| mib * MIB_BYTES)
+                .to_vec()
+        );
+        assert_eq!(
+            media_prefetch_stage_targets(22 * MIB_BYTES + MIB_BYTES / 2),
+            [
+                4 * MIB_BYTES,
+                8 * MIB_BYTES,
+                12 * MIB_BYTES,
+                16 * MIB_BYTES,
+                22 * MIB_BYTES + MIB_BYTES / 2,
+            ]
+        );
+        assert!(media_prefetch_stage_targets(0).is_empty());
+        assert_eq!(
+            media_prefetch_stage_targets(u64::MAX).last().copied(),
+            Some(MEDIA_PREFETCH_AHEAD_HARD_LIMIT_BYTES)
+        );
+    }
+}
+
+mod share_links {
+    use crate::stream_conventions::{HlsStart, StreamShareRoute, parse_stream_share_link};
+
+    const OWNER: &str = "352eabdea9cb05e984a8828d2a6df3d3b5023260";
+    const MIXED_CASE_OWNER: &str = "6F2728386F8a47ef5EBe323721188e630Ff0FdE9";
+    const CANONICAL_OWNER: &str = "6f2728386f8a47ef5ebe323721188e630ff0fde9";
+    const TOPIC: &str = "0d216633-3475-4c26-8dd0-9935ef854bbc";
+
+    #[test]
+    fn parses_the_exact_mainnet_stream_routes() {
+        let parsed =
+            parse_stream_share_link(&format!("/weeb-3/stream/{MIXED_CASE_OWNER}/{TOPIC}")).unwrap();
+
+        assert_eq!(parsed.owner, CANONICAL_OWNER);
+        assert_eq!(parsed.topic, TOPIC);
+        assert_eq!(parsed.start, HlsStart::Beginning);
+        assert_eq!(
+            parse_stream_share_link(&format!("/weeb-3/live/stream/{MIXED_CASE_OWNER}/{TOPIC}"))
+                .unwrap()
+                .start,
+            HlsStart::Live
+        );
+        assert_eq!(
+            parse_stream_share_link(&format!("stream/{OWNER}/topic%2Fpart%20%E6%97%A5")),
+            StreamShareRoute::new(OWNER, "topic/part 日")
+        );
+    }
+
+    #[test]
+    fn construction_rejects_invalid_owner_and_topic_values() {
+        assert_eq!(
+            StreamShareRoute::new(MIXED_CASE_OWNER, TOPIC)
+                .unwrap()
+                .owner,
+            CANONICAL_OWNER
+        );
+
+        for owner in [
+            "",
+            "not-an-owner",
+            "0x352eabdea9cb05e984a8828d2a6df3d3b5023260",
+        ] {
+            assert!(StreamShareRoute::new(owner, TOPIC).is_err());
+        }
+        for topic in ["", ".", "..", "line\nbreak"] {
+            assert!(
+                StreamShareRoute::new(OWNER, topic).is_err(),
+                "accepted topic {topic:?}"
+            );
+        }
+        assert!(StreamShareRoute::new(OWNER, "é".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn rejects_aliases_indices_urls_and_malformed_paths() {
+        let invalid = [
+            format!("/weeb-3/mainnet/stream/{OWNER}/{TOPIC}"),
+            format!("/weeb-3/testnet/stream/{OWNER}/{TOPIC}"),
+            format!("/weeb-3/mainnet/live/stream/{OWNER}/{TOPIC}"),
+            format!("/weeb-3/testnet/live/stream/{OWNER}/{TOPIC}"),
+            format!("/weeb-3/stream/{OWNER}/{TOPIC}/69"),
+            format!("/weeb-3/live/{OWNER}/{TOPIC}"),
+            format!("/weeb-3/live/stream/{OWNER}/{TOPIC}/"),
+            format!("/weeb-3/watch/video/{OWNER}/{TOPIC}"),
+            format!("/weeb-3/hls/{OWNER}/{TOPIC}"),
+            format!("/weeb-3/stream/not-an-owner/{TOPIC}"),
+            format!("/weeb-3/stream/{OWNER}"),
+            format!("/weeb-3/stream/{OWNER}/{TOPIC}/"),
+            format!("/weeb-3/stream/{OWNER}/bad%escape"),
+            format!("/weeb-3/stream/{OWNER}/%FF"),
+            format!("/weeb-3/stream/{OWNER}/{TOPIC}?index=7"),
+            format!("/weeb-3/live/stream/{OWNER}/{TOPIC}?index=7"),
+            format!("/weeb-3/stream/{OWNER}/{TOPIC}#fragment"),
+            format!("//host/weeb-3/stream/{OWNER}/{TOPIC}"),
+            format!("https://host/weeb-3/stream/{OWNER}/{TOPIC}"),
+            format!("/other/stream/{OWNER}/{TOPIC}"),
+        ];
+
+        for input in invalid {
+            assert!(
+                parse_stream_share_link(&input).is_err(),
+                "accepted {input:?}"
+            );
+        }
+    }
+}
+
+mod routes {
+    use crate::stream_conventions::{
+        STREAMING_ROUTE_BASE, STREAMING_SERVICE_WORKER_SCOPE, STREAMING_SERVICE_WORKER_URL,
+        route_resource, streaming_route_path,
+    };
+
+    #[test]
+    fn standalone_routes_are_fixed() {
+        assert_eq!(STREAMING_ROUTE_BASE, "/weeb-3");
+        assert_eq!(streaming_route_path("hls/bytes"), "/weeb-3/hls/bytes");
+        assert_eq!(streaming_route_path("/feeds"), "/weeb-3/feeds");
+        assert_eq!(STREAMING_SERVICE_WORKER_URL, "/weeb-3/service.js");
+        assert_eq!(STREAMING_SERVICE_WORKER_SCOPE, "/weeb-3/");
+        for (scope, expected) in [
+            ("", Some("%2FABC/")),
+            ("mainnet/", Some("%2FABC/")),
+            ("testnet/", Some("%2FABC/")),
+            ("/", None),
+            ("MAINNET/", None),
+            ("mainnet/testnet/", None),
+        ] {
+            let path = format!("/weeb-3/{scope}hls/bytes/%2FABC/");
+            assert_eq!(route_resource(&path, "hls/bytes/"), expected);
+        }
+    }
+}
+
+mod network_routes {
+    use crate::{
+        nav::{
+            ResourceRoute, parse_networked_resource_route, parse_resource_route,
+            route_network_mode_from_path,
+        },
+        network_profile::NetworkMode,
+        stream_conventions::HlsStart,
+    };
+
+    const REFERENCE: &str = "919b5395bf7a59cbb3b365769de09a2b15ac5d897823dda9270259a3c038d574";
+    const OWNER: &str = "352eabdea9cb05e984a8828d2a6df3d3b5023260";
+    const TOPIC: &str = "cfbbc155d709547b198638d0fb11d733359561538d8bd606a9ab257354d13bcc";
+
+    #[test]
+    fn existing_transport_routes_keep_their_network_rules() {
+        for tail in [
+            format!("bzz/{REFERENCE}"),
+            format!("bzz/{REFERENCE}/index.html"),
+            format!("bytes/{REFERENCE}"),
+            format!("chunks/{REFERENCE}"),
+        ] {
+            assert_eq!(
+                route_network_mode_from_path(&format!("/weeb-3/{tail}")),
+                Some(NetworkMode::Mainnet)
+            );
+            assert_eq!(
+                route_network_mode_from_path(&format!("/weeb-3/mainnet/{tail}")),
+                Some(NetworkMode::Mainnet)
+            );
+            assert_eq!(
+                route_network_mode_from_path(&format!("/weeb-3/testnet/{tail}")),
+                Some(NetworkMode::Testnet)
+            );
+        }
+
+        assert_eq!(
+            route_network_mode_from_path("/weeb-3/bzz"),
+            Some(NetworkMode::Mainnet)
+        );
+        assert_eq!(
+            route_network_mode_from_path("/weeb-3/testnet/bzz"),
+            Some(NetworkMode::Testnet)
+        );
+    }
+
+    #[test]
+    fn existing_resource_routes_retain_network_identity() {
+        let mainnet =
+            parse_networked_resource_route(&format!("/weeb-3/bytes/{REFERENCE}")).unwrap();
+        assert_eq!(mainnet.network, NetworkMode::Mainnet);
+        assert_eq!(
+            mainnet.resource,
+            ResourceRoute::Bytes(REFERENCE.to_string())
+        );
+
+        let explicit_mainnet =
+            parse_networked_resource_route(&format!("/weeb-3/mainnet/bytes/{REFERENCE}")).unwrap();
+        assert_eq!(explicit_mainnet.network, NetworkMode::Mainnet);
+        assert_eq!(explicit_mainnet.resource, mainnet.resource);
+
+        let testnet =
+            parse_networked_resource_route(&format!("/weeb-3/testnet/bytes/{REFERENCE}")).unwrap();
+        assert_eq!(testnet.network, NetworkMode::Testnet);
+        assert_eq!(testnet.resource, mainnet.resource);
+        assert_eq!(
+            parse_resource_route(&format!("/weeb-3/testnet/bytes/{REFERENCE}")),
+            Some(ResourceRoute::Bytes(REFERENCE.to_string()))
+        );
+    }
+
+    #[test]
+    fn exact_stream_routes_are_mainnet_hls() {
+        let route =
+            parse_networked_resource_route(&format!("/weeb-3/stream/{OWNER}/{TOPIC}")).unwrap();
+        assert_eq!(route.network, NetworkMode::Mainnet);
+        assert_eq!(
+            route.resource,
+            ResourceRoute::Hls {
+                owner: OWNER.to_string(),
+                topic: TOPIC.to_string(),
+                start: HlsStart::Beginning,
+            }
+        );
+        let live = parse_networked_resource_route(&format!("/weeb-3/live/stream/{OWNER}/{TOPIC}"))
+            .unwrap();
+        assert_eq!(live.network, NetworkMode::Mainnet);
+        assert_eq!(
+            live.resource,
+            ResourceRoute::Hls {
+                owner: OWNER.to_string(),
+                topic: TOPIC.to_string(),
+                start: HlsStart::Live,
+            }
+        );
+
+        for alias in [
+            format!("/weeb-3/mainnet/stream/{OWNER}/{TOPIC}"),
+            format!("/weeb-3/testnet/stream/{OWNER}/{TOPIC}"),
+            format!("/weeb-3/mainnet/live/stream/{OWNER}/{TOPIC}"),
+            format!("/weeb-3/stream/{OWNER}/{TOPIC}/69"),
+        ] {
+            assert!(parse_networked_resource_route(&alias).is_none());
+        }
+    }
+
+    #[test]
+    fn invalid_routes_do_not_acquire_a_network() {
+        for path in [
+            "/weeb-3/",
+            "/weeb-3/testnetish/bzz",
+            "/weeb-3/testnetish/bytes/919b",
+            "/weeb-3/bytes/not-a-reference",
+            "/weeb-3/hls/bytes/not-a-reference",
+            "/weeb-3/mainnet/stream/352eabdea9cb05e984a8828d2a6df3d3b5023260/topic",
+        ] {
+            assert_eq!(
+                route_network_mode_from_path(path),
+                None,
+                "invalid route unexpectedly selected a network: {path}"
+            );
+        }
+    }
+}
+mod service_worker {
+    use crate::source::between as source_between;
+
+    const STATIC_WORKER: &str = include_str!("../static/service.js");
+    const INTERFACE: &str = include_str!("../src/interface.rs");
+    const INTERFACE_RUNTIME: &str = include_str!("../src/interface_runtime_conventions.rs");
+    const LIBRARY: &str = include_str!("../src/library.rs");
+    const NAV: &str = include_str!("../src/nav.rs");
+    const STATIC_404: &str = include_str!("../static/404.html");
+    const MAIN_SERVER: &str = include_str!("../src/main.rs");
+
+    #[test]
+    fn interface_mount_waits_for_the_shared_node_before_reading_routes() {
+        let npm_start = source_between(
+            LIBRARY,
+            "fn schedule_start(&self, options: StartOptions)",
+            "async fn boot_runtime(&self)",
+        );
+        assert!(!npm_start.contains("install_service_worker_message_bridge"));
+        assert!(npm_start.contains("get_service_worker().await"));
+        assert!(npm_start.contains("configure_shared_node(&inner"));
+
+        let implicit_start = source_between(
+            LIBRARY,
+            "fn start_options_from_js(options: Option<JsValue>)",
+            "async fn call_promise(",
+        );
+        assert!(implicit_start.contains("route_network_mode_from_location()"));
+        assert!(INTERFACE_RUNTIME.contains("weeb3.configure(expected_network_id, dial_requests)"));
+        let mount = source_between(
+            INTERFACE,
+            "pub(crate) async fn mount_interface_with_generation(",
+            "let mut last_progress_revision",
+        );
+        assert!(
+            mount.find("weeb3.ensure().await").unwrap()
+                < mount.find("let Some(route) = read_route()").unwrap()
+        );
+        assert!(!mount.contains("connect_all_bootnode_settings("));
+        assert!(!mount.contains("if read_initial_routes"));
+    }
+
+    #[test]
+    fn optional_interface_callback_is_retained_without_polling_it() {
+        assert!(INTERFACE.contains("let _retained_message_callback = if let Some(button)"));
+        assert!(INTERFACE.contains("Some(callback_prereq)"));
+        assert!(!INTERFACE.contains("retained_message_callbacks"));
+        assert!(!INTERFACE.contains("_retained_callback_count"));
+    }
+
+    #[test]
+    fn every_network_switch_retires_the_active_stream_before_reconfiguration() {
+        let npm_start = source_between(
+            LIBRARY,
+            "fn schedule_start(&self, options: StartOptions)",
+            "async fn boot_runtime(&self)",
+        );
+        crate::source::assert_first_in_order(npm_start, &[
+            "crate::stream::release_current_stream_view()",
+            "configure_shared_node(&inner",
+        ]);
+
+        let settings = source_between(
+            INTERFACE_RUNTIME,
+            "pub(super) async fn apply_network_settings_and_connect(",
+            "pub(super) fn current_network_id_input()",
+        );
+        crate::source::assert_first_in_order(settings, &[
+            "crate::stream::release_current_stream_view()",
+            "connect_all_bootnode_settings(",
+        ]);
+
+        let api_switch = source_between(
+            LIBRARY,
+            "pub async fn switch_network(&self, mode: String)",
+            "#[wasm_bindgen(js_name = retrieve)]",
+        );
+        crate::source::assert_first_in_order(api_switch, &[
+            "crate::stream::release_current_stream_view()",
+            "configure_shared_node(&self.inner",
+        ]);
+    }
+
+    #[test]
+    fn npm_render_mount_cannot_reopen_a_superseded_route() {
+        let render = source_between(
+            LIBRARY,
+            "pub fn render_interface(&self, container: Element)",
+            "#[wasm_bindgen(js_name = attachStream)]",
+        );
+        crate::source::assert_contains(render, &[
+            "self.startup.begin()",
+            "let guard = startup.serial.lock().await",
+            "route_network_mode_from_location()",
+            "startup.finish(None)",
+            "Some(initial_result_generation)",
+        ]);
+
+        crate::source::assert_first_in_order(render, &[
+            "configure_shared_node(&s",
+            "startup.finish(None)",
+        ]);
+
+        let mount = source_between(
+            INTERFACE,
+            "pub(crate) async fn mount_interface_with_generation(",
+            "let mut last_progress_revision",
+        );
+        assert!(mount.contains("initial_result_generation: Option<u64>"));
+        assert!(mount.contains("result_view_request_is_current(generation)"));
+    }
+
+    #[test]
+    fn originating_window_relay_is_cached_after_one_network_checked_ping() {
+        let selection = source_between(
+            STATIC_WORKER,
+            "function isStableWindowClient(client)",
+            "function closeMessagePort(",
+        );
+        crate::source::assert_contains(selection, &[
+            "async function windowNetworkId(client)",
+            "{ type: \"WEEB3_CLIENT_PING\" }",
+            "response?.type !== \"WEEB3_CLIENT_PONG\"",
+            "response?.sharedWorkerProtocol",
+            "async function originatingWindow(clientId, resultingClientId)",
+            "for (const id of [clientId, resultingClientId])",
+            "windowNetworkDiscoveries.get(client.id)",
+            "cachedWindowNetworks.set(client.id, networkId)",
+            "allowFallback = true",
+            "includeUncontrolled: false",
+        ]);
+        assert!(!selection.contains("includeUncontrolled: true"));
+        assert_eq!(STATIC_WORKER.matches("WEEB3_CLIENT_PING").count(), 1);
+
+        let fetch = source_between(
+            STATIC_WORKER,
+            "self.addEventListener(\"fetch\", (event) => {",
+            "function isStableWindowClient(client)",
+        );
+        assert!(fetch.contains("event.clientId, event.resultingClientId"));
+        assert!(
+            STATIC_WORKER.contains("requestClient(networkId, clientId, resultingClientId, false)")
+        );
+    }
+
+    #[test]
+    fn worker_routes_only_explicit_requests_to_the_matching_network() {
+        let route_network = source_between(
+            STATIC_WORKER,
+            "function canonicalRouteNetworkId(pathname)",
+            "function isNetworkShellPath(pathname)",
+        );
+        assert!(route_network.contains("if (!pathname.startsWith(API_PATH))"));
+        assert!(route_network.contains("const relative = pathname.substring(API_PATH.length)"));
+        assert!(
+            route_network
+                .contains("relative === \"testnet\" || relative.startsWith(\"testnet/\") ? 10 : 1")
+        );
+
+        let fetch_handler = source_between(
+            STATIC_WORKER,
+            "self.addEventListener(\"fetch\", (event) => {",
+            "function isStableWindowClient(client)",
+        );
+        for route in [
+            "isBzzUploadPath",
+            "canonicalBzzResource",
+            "canonicalRawResource",
+            "canonicalFeedResource",
+        ] {
+            assert!(
+                fetch_handler.contains(route),
+                "missing worker route {route}"
+            );
+        }
+        assert!(fetch_handler.contains("if (url.origin !== SCOPE.origin)"));
+        assert!(!fetch_handler.contains("respondWith(fetch(request))"));
+        assert!(!fetch_handler.contains("respondWith(fetchOrError(request))"));
+        assert!(!STATIC_WORKER.contains("cache.addAll("));
+        assert!(!STATIC_WORKER.contains("caches.delete("));
+
+        let raw_routes = source_between(
+            STATIC_WORKER,
+            "function canonicalRawResource(url)",
+            "function canonicalFeedResource(url)",
+        );
+        assert!(raw_routes.contains("RAW_ROUTE_MARKERS.find(([marker]) => url.pathname.startsWith(marker))"));
+        assert!(raw_routes.contains(r#"route[1] !== "hls-bytes" || isSwarmReference(resource)"#));
+        assert!(raw_routes.contains("? resource : null;"));
+    }
+
+    #[test]
+    fn server_and_worker_expose_only_the_exact_stream_shell_routes() {
+        assert!(
+            MAIN_SERVER.contains(r#".route("/weeb-3/stream/{owner}/{topic}", get(get_stream))"#)
+        );
+        assert!(
+            MAIN_SERVER
+                .contains(r#".route("/weeb-3/live/stream/{owner}/{topic}", get(get_stream))"#)
+        );
+        assert!(MAIN_SERVER.contains(r#".route("/{*wildcard}", get(get_404))"#));
+        assert!(!MAIN_SERVER.contains("watch/video"));
+        assert!(MAIN_SERVER.contains("/weeb-3/hls-stream-example.html"));
+
+        let worker_matcher = source_between(
+            STATIC_WORKER,
+            "function isDirectShareShellPath(pathname)",
+            "function isBzzUploadPath(pathname)",
+        );
+        assert!(worker_matcher.contains(r#"parts[0] === "live""#));
+        assert!(worker_matcher.contains("parts.length === streamOffset + 3"));
+        assert!(worker_matcher.contains(r#"parts[streamOffset] === "stream""#));
+        assert!(worker_matcher.contains("/^[a-fA-F0-9]{40}$/"));
+        crate::source::assert_excludes(worker_matcher, &[
+            "testnet",
+            "mainnet",
+            "index",
+        ]);
+
+        let fetch_handler = source_between(
+            STATIC_WORKER,
+            "self.addEventListener(\"fetch\", (event) => {",
+            "function isStableWindowClient(client)",
+        );
+        assert!(fetch_handler.contains("isAppShellNavigation(request)"));
+        assert!(fetch_handler.contains("isDirectShareShellPath(url.pathname)"));
+        assert!(!STATIC_WORKER.contains("watch/video"));
+    }
+
+    #[test]
+    fn github_pages_hash_handoff_restores_the_direct_stream_path() {
+        assert!(STATIC_404.contains(r#"window.location.replace("/weeb-3/#" + path"#));
+        assert!(NAV.contains(r##"let Some(route) = hash.strip_prefix("#/")"##));
+        assert!(NAV.contains(r#"format!("{STREAMING_ROUTE_BASE}/{route}")"#));
+        assert!(NAV.contains("history.replace_state_with_url("));
+        let startup = source_between(
+            INTERFACE,
+            "pub async fn interweeb(",
+            "pub(crate) async fn mount_interface(",
+        );
+        assert!(
+            startup.find("clear_hash_route();").unwrap()
+                < startup.find("route_network_mode_from_location()").unwrap()
+        );
+    }
+}
+mod stream_reader_concurrency {
+    use crate::source::between;
+
+    const STREAMING_PLAYER: &str = include_str!("../src/stream.rs");
+    const PREFETCH_POLICY: &str = include_str!("../src/stream_conventions.rs");
+
+    const MIB_BYTES: u64 = 1024 * 1024;
+    const STARTUP_RESPONSE_BYTES: u64 = 8 * MIB_BYTES;
+    const SEEK_REQUEST_GAP_BYTES: u64 = 6 * MIB_BYTES;
+    const SEEK_RESET_GAP_BYTES: u64 = 16 * MIB_BYTES;
+
+    fn source_section(start: &str, end: &str) -> &'static str {
+        between(STREAMING_PLAYER, start, end)
+    }
+
+    fn request_is_seek(
+        previous_anchor: Option<u64>,
+        previous_high_water: i64,
+        previous_request_start: u64,
+        start: u64,
+    ) -> bool {
+        let is_request_jump = previous_anchor.is_some()
+            && start.saturating_add(SEEK_REQUEST_GAP_BYTES) < previous_request_start;
+        previous_anchor.is_some()
+            && (is_request_jump
+                || start.saturating_add(SEEK_RESET_GAP_BYTES) < previous_anchor.unwrap_or(0)
+                || start as i64 > previous_high_water + SEEK_RESET_GAP_BYTES as i64)
+    }
+
+    #[test]
+    fn waiter_timeout_keeps_the_draining_singleflight_registered() {
+        let window = source_section(
+            "async fn read_range_window(",
+            "fn spawn_prefetch_media_stages(",
+        );
+        assert!(window.contains("RangeReadError::waiter_timeout(error)"));
+        let timeout = window.split_once("Err(_) => {").unwrap().1;
+        assert!(timeout.find("waiter.retain_owner()").unwrap() < timeout.find("RangeReadError::waiter_timeout(error)").unwrap());
+        assert!(!timeout.contains(".pending_ranges"));
+        let retain = source_section("impl RangeWaiterGuard {", "impl Drop for RangeWaiterGuard {");
+        assert!(retain.contains("shared.admission = None"));
+
+        let response = source_section(
+            "async fn fetch_bzz_response(",
+            "async fn resolve_bzz_cached(",
+        );
+        assert!(response.contains("if !error.waiter_timed_out"));
+        assert!(
+            response.contains("note_media_range_failure")
+                && response.contains("return FetchResponse::error(503, error.message)")
+        );
+    }
+
+    #[test]
+    fn a_terminal_window_failure_does_not_fail_sibling_windows() {
+        let failure = source_section(
+            "fn note_media_range_failure(",
+            "async fn read_cached_range_with_retry(",
+        );
+        assert!(failure.contains("state.mark_failure(start)"));
+        assert!(!failure.contains("fail_pending_ranges_with_prefix"));
+        assert!(!failure.contains("reset_media_state"));
+    }
+
+    #[test]
+    fn normal_startup_continuation_is_not_a_seek() {
+        let previous_high_water = STARTUP_RESPONSE_BYTES as i64 - 1;
+        assert!(!request_is_seek(
+            Some(0),
+            previous_high_water,
+            0,
+            STARTUP_RESPONSE_BYTES,
+        ));
+        assert!(request_is_seek(
+            Some(0),
+            previous_high_water,
+            0,
+            40 * MIB_BYTES,
+        ));
+        assert!(request_is_seek(
+            Some(40 * MIB_BYTES),
+            48 * MIB_BYTES as i64,
+            40 * MIB_BYTES,
+            0,
+        ));
+
+        let begin = source_section("fn begin_media_range(", "fn response_range_for_request(");
+        assert!(begin.contains(
+            "start.saturating_add(STREAM_SEEK_REQUEST_GAP_BYTES) < previous_request_start"
+        ));
+        assert!(!begin.contains(
+            "start > previous_request_start.saturating_add(STREAM_SEEK_REQUEST_GAP_BYTES)"
+        ));
+        assert!(begin.contains("start as i64 > previous_high_water"));
+    }
+
+    #[test]
+    fn stable_and_seekable_reads_have_separate_pending_slots() {
+        let keying = source_section(
+            "fn pending_range_key(",
+            "fn range_storage_window_for_start(",
+        );
+        assert!(keying.contains("\"{cache_key}|pending:stable\""));
+        assert!(keying.contains("\"{cache_key}|pending:media\""));
+
+        let window = source_section(
+            "async fn read_range_window(",
+            "fn spawn_prefetch_media_stages(",
+        );
+        assert!(window.contains("range_load_role(&cache_key, generation, cancel_when_unused)"));
+        let moved_key = window.find("let leader_cache_key = cache_key;").unwrap();
+        let remembered = window.find("remember_range(").unwrap();
+        let completed = window.find("if let Some(pending)").unwrap();
+        assert!(moved_key < remembered && remembered < completed);
+        assert!(window[completed..].contains(".take(&leader_pending_key, load_id)"));
+        assert!(window[completed..].contains("finish_range_waiters(pending.waiters, load_result)"));
+    }
+
+    #[test]
+    fn page_media_events_do_not_mutate_the_worker_owned_fetch_cache() {
+        crate::source::assert_excludes(STREAMING_PLAYER, &[
+            "ACTIVE_BZZ_MEDIA_URL",
+            "reset_bzz_fetch_url_activity",
+            "suspend_bzz_fetch_url_prefetch",
+            "BZZ_MEDIA_PLAYING",
+        ]);
+
+        let retry = source_section("fn install_play_retries(", "fn schedule_media_retry(");
+        assert!(retry.contains("MediaRetryState"));
+        assert!(!retry.contains("FETCH_CACHE"));
+    }
+}

@@ -779,6 +779,12 @@ fn multiplication_table() -> [[u8; 256]; 256] {
 static GF_MUL: std::sync::LazyLock<[[u8; 256]; 256]> =
     std::sync::LazyLock::new(multiplication_table);
 
+#[test]
+fn nonzero_field_elements_have_multiplicative_inverses() {
+    for value in 1..=u8::MAX {
+        assert_eq!(gf_mul(value, gf_inverse(value)), 1);
+    }
+}
 
 pub(crate) fn validated_upload_redundancy(value: u8) -> Option<RedundancyLevel> {
     RedundancyLevel::from_u8(value)

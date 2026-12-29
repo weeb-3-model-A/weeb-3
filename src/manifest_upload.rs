@@ -9,6 +9,8 @@ use crate::{
 };
 use rand::Rng;
 use serde_json::json;
+#[cfg(test)]
+use wasm_bindgen_test::wasm_bindgen_test;
 
 fn manifest_obfuscation_key(obfuscated: bool) -> [u8; 32] {
     let mut key = [0; 32];
@@ -54,6 +56,24 @@ fn serialize_manifest(encrypted: bool, reference: Vec<u8>, forks: Vec<Vec<u8>>) 
     obfuscate_manifest(manifest)
 }
 
+#[cfg(test)]
+#[wasm_bindgen_test]
+fn plain_manifest_serialization_matches_mantaray_layout() {
+    let slash = encode_fork(b"/", &[1; 32], &[], true).unwrap();
+    let a = encode_fork(b"a", &[2; 32], &[], true).unwrap();
+    let manifest = serialize_manifest(false, vec![], vec![a.clone(), slash.clone()]);
+
+    assert_eq!(&manifest[..32], &[0; 32]);
+    assert_eq!(&manifest[32..63], MANTARAY_VERSION_02);
+    assert_eq!(manifest[63], 32);
+    assert_eq!(&manifest[64..96], &[0; 32]);
+    let mut index = [0; 32];
+    for &byte in b"/a" {
+        index[(byte / 8) as usize] |= 1 << (byte % 8);
+    }
+    assert_eq!(&manifest[96..128], index);
+    assert_eq!(&manifest[128..], [slash, a].concat());
+}
 
 pub(crate) struct ManifestNode {
     pub(crate) data: Vec<u8>, // repurposed as address

@@ -475,3 +475,63 @@ pub fn parse_address(
     );
     recover_address(signature, &sign_data).unwrap_or_default()
 }
+
+#[cfg(test)]
+mod hash_tests {
+    use super::*;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    fn sparse_bmt_matches_the_full_tree_at_every_section_boundary() {
+        let data: Vec<u8> = (0..CHUNK_SIZE).map(|index| (index % 251) as u8).collect();
+        for boundary in (0..=CHUNK_SIZE).step_by(SECTION2_SIZE) {
+            for length in [
+                boundary.saturating_sub(1),
+                boundary,
+                (boundary + 1).min(CHUNK_SIZE),
+            ] {
+                let mut padded = vec![0; CHUNK_SIZE];
+                padded[..length].copy_from_slice(&data[..length]);
+                let mut level = padded;
+                while level.len() > HASH_SIZE {
+                    level = level
+                        .chunks_exact(SECTION2_SIZE)
+                        .flat_map(web3::signing::keccak256)
+                        .collect();
+                }
+                assert_eq!(bmt_root(&data[..length]).unwrap().as_slice(), level);
+                let mut zero_tail = data[..length].to_vec();
+                zero_tail.resize(CHUNK_SIZE, 0);
+                assert_eq!(bmt_root(&zero_tail).unwrap().as_slice(), level);
+            }
+        }
+        assert_eq!(bmt_root(&[]), bmt_root(&[0; CHUNK_SIZE]));
+        assert!(bmt_root(&[0; CHUNK_SIZE + 1]).is_none());
+        assert!(!valid_cac(&[0; SPAN_SIZE - 1], &[0; HASH_SIZE]));
+    }
+
+    #[wasm_bindgen_test]
+    fn minimal_keccak_matches_independent_backends() {
+        for length in 0..=CHUNK_SIZE {
+            for input in [
+                (0..length).map(|index| index as u8).collect::<Vec<_>>(),
+                vec![0xff; length],
+            ] {
+                assert_eq!(alloy_primitives::keccak256(&input).0, keccak256(&input));
+                assert_eq!(
+                    web3::signing::hash_message(&input).0,
+                    eip191_hash_message(&input)
+                );
+            }
+        }
+        for (input, expected) in [
+            ("", "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"),
+            ("abc", "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45"),
+        ] {
+            assert_eq!(hex::encode(keccak256(input.as_bytes())), expected);
+        }
+        for name in ["", "eth", "swarm.eth", "a..ETH", "é.eth", "\0.eth", "."] {
+            assert_eq!(namehash(name), web3::signing::namehash(name));
+        }
+    }
+}

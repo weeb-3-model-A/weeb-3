@@ -377,3 +377,7 @@ impl Drop for Socket {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/websocket.rs"]
+mod tests;

@@ -69,3 +69,21 @@ pub(crate) async fn resolve_ens_reference(name: String, rpc_url: &str) -> Vec<u8
     .await
     .unwrap_or_default()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn ens_calls_encode_standard_selectors() {
+        for (signature, selector) in [
+            ("resolver(bytes32)", "0178b8bf"),
+            ("contenthash(bytes32)", "bc1c58d1"),
+        ] {
+            assert_eq!(
+                hex::encode(abi_call(signature, &[[1; 32]])),
+                format!("{selector}{}", "01".repeat(32))
+            );
+        }
+    }
+}

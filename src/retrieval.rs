@@ -1698,3 +1698,797 @@ pub async fn seek_next_feed_update_index(
     seek_feed_frontier(owner, topic, chunk_retrieve_chan)
         .await?.1.ok_or(())
 }
+
+#[cfg(test)]
+mod decrypt_tests {
+    use super::*;
+
+    fn encrypted_chunk(span: u64, content: &[u8], key: &[u8; HASH_SIZE], pad: bool) -> Vec<u8> {
+        let mut chunk = span.to_le_bytes().to_vec();
+        chunk.extend_from_slice(content);
+        if pad {
+            chunk.resize(CHUNK_WITH_SPAN_SIZE, 0xa5);
+        }
+
+        let span_key = encryption_segment_key(key, (CHUNK_SIZE / HASH_SIZE) as u32);
+        for (byte, mask) in chunk[..erasure_coding::SPAN_SIZE].iter_mut().zip(span_key) {
+            *byte ^= mask;
+        }
+        for (counter, segment) in chunk[erasure_coding::SPAN_SIZE..]
+            .chunks_mut(HASH_SIZE)
+            .enumerate()
+        {
+            let segment_key = encryption_segment_key(key, counter as u32);
+            for (byte, mask) in segment.iter_mut().zip(segment_key) {
+                *byte ^= mask;
+            }
+        }
+        chunk
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn encrypted_cac_and_soc_payloads_have_identical_canonical_output() {
+        let key = [0x5a; HASH_SIZE];
+        let pattern = b"retrieved payload";
+        let plain_reference = vec![0x11; HASH_SIZE];
+        let (address, plain_key, encrypted) = chunk_address_parts(&plain_reference);
+        assert_eq!(address, plain_reference);
+        assert!(plain_key.is_empty());
+        assert!(!encrypted);
+
+        let mut encrypted_reference = vec![0x11; HASH_SIZE];
+        encrypted_reference.extend_from_slice(&key);
+        let (address, extracted_key, encrypted) = chunk_address_parts(&encrypted_reference);
+        assert_eq!(address, &encrypted_reference[..HASH_SIZE]);
+        assert_eq!(extracted_key, key);
+        assert!(encrypted);
+        for length in [0, 1, 17, 31, 32, 33, 64, 135, 136, 137, 4095, 4096] {
+            let payload: Vec<_> = pattern.iter().copied().cycle().take(length).collect();
+            let ciphertext: Bytes = encrypted_chunk(length as u64, &payload, &key, true).into();
+            let mut expected = (length as u64).to_le_bytes().to_vec();
+            expected.extend_from_slice(&payload);
+            let canonical =
+                decode_shared_raw_join_chunk(ciphertext.clone(), &encrypted_reference).unwrap();
+            assert_eq!(canonical.level, RedundancyLevel::None);
+            assert_eq!(canonical.span, length as u64);
+            assert_eq!(canonical.payload.as_ref(), payload.as_slice());
+
+            let mut soc = vec![0x33; 97];
+            soc.extend_from_slice(&ciphertext);
+            for (chunk, soc) in [(ciphertext.clone(), false), (soc.into(), true)] {
+                assert_eq!(decode_retrieved_chunk(chunk, soc, extracted_key, true), expected);
+            }
+        }
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn malformed_or_short_ciphertext_returns_empty_without_panicking() {
+        let key = [0x2c; HASH_SIZE];
+        assert!(decrypt(&[], &key).is_empty());
+        assert!(decrypt(&[0; erasure_coding::SPAN_SIZE - 1], &key).is_empty());
+        assert!(decrypt(&[0; erasure_coding::SPAN_SIZE], &key[..HASH_SIZE - 1]).is_empty());
+
+        let undersized = encrypted_chunk(2, b"x", &key, false);
+        assert!(decrypt(&undersized, &key).is_empty());
+        assert!(
+            decode_retrieved_chunk(
+                vec![0; 97 + erasure_coding::SPAN_SIZE - 1].into(),
+                true,
+                &key,
+                true
+            )
+            .is_empty()
+        );
+
+        let empty = encrypted_chunk(0, &[], &key, false);
+        assert_eq!(decrypt(&empty, &key), 0_u64.to_le_bytes());
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn multilevel_spans_keep_the_span_and_normalize_reference_payload_width() {
+        let key = [0xb7; HASH_SIZE];
+        let content = (0..CHUNK_SIZE)
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+
+        for (span, expected_payload_len) in [
+            (CHUNK_SIZE as u64 + 1, 2 * 64),
+            (CHUNK_SIZE as u64 * 64, CHUNK_SIZE),
+            (CHUNK_SIZE as u64 * 64 + 1, 2 * 64),
+        ] {
+            let ciphertext = encrypted_chunk(span, &content, &key, false);
+            let decrypted = decrypt(&ciphertext, &key);
+            assert_eq!(&decrypted[..erasure_coding::SPAN_SIZE], &span.to_le_bytes());
+            assert_eq!(
+                &decrypted[erasure_coding::SPAN_SIZE..],
+                &content[..expected_payload_len]
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod raw_fetch_tests {
+    use super::*;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    fn plain_chunk(payload: &[u8]) -> Bytes {
+        let mut raw = (payload.len() as u64).to_le_bytes().to_vec();
+        raw.extend_from_slice(payload);
+        raw.into()
+    }
+
+    #[wasm_bindgen_test]
+    async fn root_batches_preserve_order_exhaustion_hedging_and_replica_success() {
+        let raw = plain_chunk(b"root batch ordering and canonical replica");
+        let address = crate::content_address(&raw);
+        let replicas = erasure_coding::replicas(
+            &address,
+            RedundancyLevel::DEFAULT_DOWNLOAD,
+            bee_replica_address,
+        )
+        .unwrap();
+        let plan = std::iter::once(address.as_slice())
+            .chain(replicas.iter().map(|replica| replica.address.as_slice()))
+            .collect::<Vec<_>>();
+        let (chunks, requests) = crate::chunk_retrieve_channel();
+        let cancel = None;
+        let root = retrieve_raw_root_cancellable(&address, &chunks, &cancel);
+        pin_mut!(root);
+        assert!(futures::poll!(&mut root).is_pending());
+        for expected in &plan[..3] {
+            let request = requests.try_recv().unwrap();
+            assert_eq!(request.address, *expected);
+            request.chan.send(Bytes::new());
+        }
+        assert!(requests.is_empty());
+        let exhausted_at = Date::now();
+        assert!(futures::poll!(&mut root).is_pending());
+        let mut pending = Vec::new();
+        for expected in &plan[3..5] {
+            let request = requests.try_recv().unwrap();
+            assert_eq!(request.address, *expected);
+            pending.push(request);
+        }
+        assert!(requests.is_empty());
+        let first = async_std::future::timeout(Duration::from_secs(2), async {
+            let next = requests.recv();
+            pin_mut!(next);
+            match select(&mut root, next).await {
+                Either::Right((Ok(request), _)) => request,
+                _ => panic!("pending replicas must cause the next root hedge"),
+            }
+        })
+        .await
+        .unwrap();
+        assert!(Date::now() - exhausted_at >= RETRIEVE_HEDGE_AFTER_MS as f64);
+        assert_eq!(first.address, plan[5]);
+        for expected in &plan[6..9] {
+            let request = requests.try_recv().unwrap();
+            assert_eq!(request.address, *expected);
+            pending.push(request);
+        }
+        assert!(requests.is_empty());
+        first.chan.send(raw.clone());
+        assert_eq!(
+            async_std::future::timeout(Duration::from_millis(500), root)
+                .await
+                .unwrap(),
+            Some((raw, true)),
+        );
+    }
+
+    #[wasm_bindgen_test]
+    async fn feed_read_preserves_failure_and_explicit_missing_results() {
+        for (attempts, empty, dropped, malformed) in [
+            (0, 0, false, false),
+            (2, 1, false, false),
+            (2, 2, false, false),
+            (2, 2, true, false),
+            (1, 0, false, true),
+        ] {
+            let (chunks, requests) = crate::chunk_retrieve_channel();
+            let confirmed_missing = attempts > 0 && empty == attempts && !dropped;
+            let lookup = async {
+                let result = crate::bzz_stream::acquire_latest_feed(
+                    "11".repeat(20), "22".repeat(32), &chunks,
+                ).await;
+                let next = seek_next_feed_update_index("11".repeat(20), "22".repeat(32), &chunks).await;
+                assert_eq!(next, if confirmed_missing { Ok(0) } else { Err(()) });
+                result
+            };
+            let respond = async {
+                let mut first = malformed;
+                while let Ok(request) = requests.recv().await {
+                    let admission = request.admission.as_ref().unwrap();
+                    for _ in 0..attempts {
+                        assert!(admission.try_claim_physical_attempt());
+                    }
+                    for _ in 0..empty {
+                        admission.record_confirmed_empty_physical_attempt();
+                    }
+                    if dropped {
+                        drop(request);
+                    } else {
+                        request.chan.send(if std::mem::take(&mut first) {
+                            plain_chunk(b"bad")
+                        } else {
+                            Bytes::new()
+                        });
+                    }
+                }
+            };
+            pin_mut!(lookup, respond);
+            let Either::Left((result, _)) = select(lookup, respond).await else {
+                panic!("responder ended first")
+            };
+            assert_eq!(result.is_ok(), confirmed_missing);
+            assert!(result.ok().flatten().is_none());
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn selection_skips_only_permanent_peers_and_preserves_reserve_rollback() {
+        let ids = (0..200_u8)
+            .map(|index| PeerId::from_bytes(&[0, 1, index]).unwrap())
+            .collect::<Vec<_>>();
+        let peers: OverlayPeerMap = Arc::new(RefCell::new(
+            ids.iter()
+                .enumerate()
+                .map(|(i, peer)| ([i as u8; 32], *peer))
+                .collect(),
+        ));
+        let accounting: PeerAccountingMap = Arc::default();
+        let physical: PhysicalConnectionMap = Arc::default();
+        for (index, &peer) in ids.iter().enumerate() {
+            let connection_id = libp2p::swarm::ConnectionId::new_unchecked(index);
+            accounting.borrow_mut().insert(
+                peer,
+                Arc::new(RefCell::new(PeerAccounting {
+                    balance: 0,
+                    surplus_balance: 0,
+                    threshold: 0,
+                    reserve: 0,
+                    refreshment: 0.0,
+                    refresh_scheduled: false,
+                    id: peer,
+                    connection_id: Some(connection_id),
+                })),
+            );
+            crate::record_physical_connection_established(&physical, &peer, connection_id);
+        }
+        // Publishing an eligible peer makes the next atomic selection reserve it.
+        let published = std::mem::take(&mut *peers.borrow_mut());
+        accounting.borrow()[&ids[0]].borrow_mut().threshold = u64::MAX;
+        let mut skiplist = HashMap::new();
+        {
+            let (selected, retry) =
+                select_retrieve_peer(&[0; 32], &peers, &accounting, &physical, &mut skiplist);
+            assert!(selected.is_none() && !retry);
+            assert_eq!(accounting.borrow()[&ids[0]].borrow().reserve, 0);
+            *peers.borrow_mut() = published;
+            let (selected, retry) =
+                select_retrieve_peer(&[0; 32], &peers, &accounting, &physical, &mut skiplist);
+            let selected = selected.unwrap();
+            assert_eq!(selected.peer, ids[0]);
+            assert!(!retry);
+            cancel_reserve(&selected.accounting, selected.price);
+            assert_eq!(selected.accounting.borrow().reserve, 0);
+            selected.accounting.borrow_mut().threshold = 0;
+        }
+        skiplist = HashMap::new();
+        let (selected, retry) =
+            select_retrieve_peer(&[0; 32], &peers, &accounting, &physical, &mut skiplist);
+        assert!(selected.is_none() && retry);
+        assert_eq!(skiplist.capacity(), 0);
+
+        accounting.borrow_mut().remove(&ids[0]);
+        physical.lock().unwrap().remove(&ids[1]);
+        for index in [1, 3] {
+            accounting.borrow()[&ids[index]].borrow_mut().threshold = u64::MAX;
+        }
+        for _ in 0..2 {
+            let (selected, retry) =
+                select_retrieve_peer(&[0; 32], &peers, &accounting, &physical, &mut skiplist);
+            let selected = selected.unwrap();
+            assert_eq!(selected.peer, ids[3]);
+            assert!(!retry);
+            assert_eq!(skiplist, HashMap::from([
+                (ids[0], None),
+                (ids[1], Some(libp2p::swarm::ConnectionId::new_unchecked(1))),
+                (ids[3], None),
+            ]));
+            cancel_reserve(&selected.accounting, selected.price);
+            assert_eq!(selected.accounting.borrow().reserve, 0);
+            skiplist.remove(&selected.peer);
+        }
+        assert_eq!(accounting.borrow()[&ids[1]].borrow().reserve, 0);
+        skiplist.insert(ids[3], None);
+        for index in [2, 4] {
+            accounting.borrow()[&ids[index]].borrow_mut().threshold = u64::MAX;
+        }
+        // Recovered nearer credit is eligible before the next unattempted farther peer.
+        for index in [2, 4] {
+            let (selected, retry) =
+                select_retrieve_peer(&[0; 32], &peers, &accounting, &physical, &mut skiplist);
+            let selected = selected.unwrap();
+            assert_eq!(selected.peer, ids[index]);
+            assert!(!retry);
+            cancel_reserve(&selected.accounting, selected.price);
+        }
+        let (selected, retry) =
+            select_retrieve_peer(&[0; 32], &peers, &accounting, &physical, &mut skiplist);
+        assert!(selected.is_none() && retry);
+        assert_eq!(skiplist, ids[..5].iter().enumerate().map(|(index, peer)| {
+            (*peer, (index == 1).then(|| libp2p::swarm::ConnectionId::new_unchecked(1)))
+        }).collect());
+        peers.borrow_mut().retain(|overlay, _| overlay[0] < 5);
+        let (selected, retry) =
+            select_retrieve_peer(&[0; 32], &peers, &accounting, &physical, &mut skiplist);
+        assert!(selected.is_none() && !retry);
+        let peer = ids[1];
+        let original = libp2p::swarm::ConnectionId::new_unchecked(1);
+        crate::record_physical_connection_established(&physical, &peer, original);
+        assert!(select_retrieve_peer(&[0; 32], &peers, &accounting, &physical, &mut skiplist).0.is_none());
+        crate::record_physical_connection_closed(&physical, &peer, original);
+        let account = accounting.borrow_mut().remove(&peer).unwrap();
+        assert!(select_retrieve_peer(&[0; 32], &peers, &accounting, &physical, &mut skiplist).0.is_none());
+        assert_eq!(skiplist[&peer], Some(original), "missing accounting must not make a transient exclusion permanent");
+        accounting.borrow_mut().insert(peer, account.clone());
+
+        // Each outcome starts an independent flight with the same failed original session.
+        for (outcome, found) in [
+            (RetrieveAttemptResult::Empty, false),
+            (RetrieveAttemptResult::Found(Bytes::from_static(b"confirmed"), false), true),
+        ] {
+            let mut exclusions = skiplist.clone();
+            let first = libp2p::swarm::ConnectionId::new_unchecked(100);
+            account.borrow_mut().connection_id = Some(first);
+            crate::record_physical_connection_established(&physical, &peer, first);
+            let selected = select_retrieve_peer(&[0; 32], &peers, &accounting, &physical, &mut exclusions).0.unwrap();
+            assert_eq!(selected.peer, peer);
+            cancel_reserve(&selected.accounting, selected.price);
+            assert_eq!(outcome.complete(&mut exclusions).is_some(), found);
+            crate::record_physical_connection_closed(&physical, &peer, first);
+            let later = libp2p::swarm::ConnectionId::new_unchecked(101);
+            account.borrow_mut().connection_id = Some(later);
+            crate::record_physical_connection_established(&physical, &peer, later);
+            assert!(select_retrieve_peer(&[0; 32], &peers, &accounting, &physical, &mut exclusions).0.is_none());
+            assert_eq!(account.borrow().reserve, 0);
+            crate::record_physical_connection_closed(&physical, &peer, later);
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn parity_batches_fill_only_free_slots_and_skip_admitted_shards() {
+        for (data_count, parity_count, active) in
+            [(119, 9, 119), (119, 9, 110), (39, 89, 1), (20, 87, 1)]
+        {
+            let data = vec![0; data_count * HASH_SIZE];
+            let parity = (0..parity_count)
+                .flat_map(|index| [index as u8; HASH_SIZE])
+                .collect::<Vec<_>>();
+            let mut dispatched = vec![false; data_count + parity_count];
+            let (chunks, requests) = crate::chunk_retrieve_channel();
+            let (results, incoming) = mpsc::unbounded();
+            let cancel = None;
+            let mut queue = RawFetchQueue::new(&chunks, &results, &cancel);
+            let mut next = data_count;
+            for limit in [data_count - active, 1] {
+                let queued = dispatch_group_shards(
+                    data.chunks_exact(HASH_SIZE),
+                    parity.chunks_exact(HASH_SIZE),
+                    &mut dispatched,
+                    &mut queue,
+                    data_count,
+                    limit,
+                    RetrieveHedgeDemand::DistinctShardManaged,
+                );
+                assert_eq!(queued, limit.min(data_count + parity_count - next));
+                for index in next..next + queued {
+                    let request = requests.try_recv().unwrap();
+                    assert_eq!(
+                        request.hedge_demand.unwrap().current(),
+                        RetrieveHedgeDemand::DistinctShardManaged
+                    );
+                    request.chan.send(Bytes::new());
+                    assert_eq!(incoming.try_recv().unwrap().index, index);
+                }
+                next += queued;
+                assert!(requests.is_empty());
+            }
+        }
+
+        let data = [0x61; HASH_SIZE * 2];
+        let parity = [0x62; HASH_SIZE * 2];
+        let (chunks, requests) = crate::chunk_retrieve_channel();
+        let (results, incoming) = mpsc::unbounded();
+        let cancel = None;
+        let mut queue = RawFetchQueue::new(&chunks, &results, &cancel);
+        let mut dispatched = [true, false, false, false];
+        assert_eq!(
+            dispatch_group_shards(
+                data.chunks_exact(HASH_SIZE),
+                parity.chunks_exact(HASH_SIZE),
+                &mut dispatched,
+                &mut queue,
+                0,
+                2,
+                RetrieveHedgeDemand::Ordinary,
+            ),
+            2
+        );
+        for (index, address) in [(1, &data[HASH_SIZE..]), (2, &parity[..HASH_SIZE])] {
+            let request = requests.try_recv().unwrap();
+            assert_eq!(request.address, address);
+            assert_eq!(
+                request
+                    .hedge_demand
+                    .as_ref()
+                    .map(SharedRetrieveHedgeDemand::current)
+                    .unwrap_or(RetrieveHedgeDemand::Ordinary),
+                RetrieveHedgeDemand::Ordinary
+            );
+            request.chan.send(Bytes::new());
+            assert_eq!(incoming.try_recv().unwrap().index, index);
+        }
+        assert!(requests.is_empty());
+    }
+
+    #[wasm_bindgen_test]
+    async fn ready_children_finish_the_group_before_an_expired_parity_hedge() {
+        let raw = [
+            plain_chunk(b"first streamed child"),
+            plain_chunk(b"last streamed child"),
+        ];
+        let mut references: Vec<_> = raw
+            .iter()
+            .flat_map(|chunk| crate::content_address(chunk))
+            .collect();
+        references.extend_from_slice(&[0xa9; HASH_SIZE]);
+        let (chunks, requests) = crate::chunk_retrieve_channel();
+        let (events, children) = mpsc::unbounded();
+        let emitter = GroupChildEmitter {
+            context: GroupTraversalContext {
+                parent_start: 0,
+                parent_span: 8192,
+                parent_depth: 0,
+                child_capacity: 4096,
+                child_count: 2,
+            },
+            events,
+        };
+        let group = fetch_data_group_indices_streaming(
+            references.into(),
+            ReferenceLayout {
+                data_shards: 2,
+                parity_shards: 1,
+                child_capacity: 4096,
+            },
+            false,
+            0..2,
+            chunks.clone(),
+            None,
+            emitter,
+        );
+        pin_mut!(group);
+        assert!(futures::poll!(&mut group).is_pending());
+        let first = requests.try_recv().unwrap();
+        let last = requests.try_recv().unwrap();
+        assert!(requests.is_empty());
+        first.chan.send(raw[0].clone());
+        assert!(futures::poll!(&mut group).is_pending());
+        assert_eq!(children.try_recv().unwrap().1, 0);
+        assert!(children.is_empty());
+
+        // Queue the terminal data result after the hedge is due but before
+        // polling the group; it must win before any parity is admitted.
+        async_std::task::sleep(Duration::from_millis(RETRIEVE_HEDGE_AFTER_MS + 25)).await;
+        last.chan.send(raw[1].clone());
+        assert_eq!(group.await, Some(()));
+        assert_eq!(children.try_recv().unwrap().1, 1);
+        assert!(children.is_empty());
+        assert!(requests.is_empty());
+    }
+
+    #[wasm_bindgen_test]
+    async fn partial_group_recovers_or_cancels_without_abandoning_owned_attempts() {
+        for cancel_group in [false, true] {
+            let raw: Vec<_> = (0..3)
+                .map(|index| plain_chunk(&[0xd1, index, cancel_group as u8]))
+                .collect();
+            let references: Vec<_> = raw
+                .iter()
+                .map(|chunk| Bytes::from(crate::content_address(chunk)))
+                .collect();
+            let encoder = erasure_coding::ParityEncoder::new_padded(
+                &raw.iter().map(Bytes::as_ref).collect::<Vec<_>>(),
+                2,
+                CHUNK_WITH_SPAN_SIZE,
+            )
+            .unwrap();
+            let parity: Vec<Bytes> = (0..2)
+                .map(|index| encoder.encode_shard(index).unwrap().into())
+                .collect();
+            let payload = references
+                .iter()
+                .flat_map(|reference| reference.iter().copied())
+                .chain(
+                    parity
+                        .iter()
+                        .flat_map(|chunk| crate::content_address(chunk)),
+                )
+                .collect::<Vec<_>>();
+            let registry = crate::retrieval_conventions::RetrieveCancelRegistry::default();
+            let cancel = registry.register("group recovery fixture".into(), 1).await;
+            let (chunks, requests) = crate::chunk_retrieve_channel();
+            let (events, children) = mpsc::unbounded();
+            let emitter = GroupChildEmitter {
+                context: GroupTraversalContext {
+                    parent_start: 0,
+                    parent_span: 12288,
+                    parent_depth: 0,
+                    child_capacity: 4096,
+                    child_count: 3,
+                },
+                events,
+            };
+            let group = fetch_data_group_indices_streaming(
+                payload.into(),
+                ReferenceLayout {
+                    data_shards: 3,
+                    parity_shards: 2,
+                    child_capacity: 4096,
+                },
+                false,
+                0..1,
+                chunks.clone(),
+                cancel,
+                emitter,
+            );
+            pin_mut!(group);
+            assert!(futures::poll!(&mut group).is_pending());
+            requests.try_recv().unwrap().chan.send(Bytes::new());
+            assert!(futures::poll!(&mut group).is_pending());
+            let data = requests.try_recv().unwrap();
+            let late = requests.try_recv().unwrap();
+            assert_eq!(late.address, references[2].as_ref());
+            let admission = late.admission.clone().unwrap();
+            assert!(admission.try_claim_physical_attempt());
+            data.chan.send(raw[1].clone());
+            for raw_parity in parity {
+                requests.try_recv().unwrap().chan.send(raw_parity);
+            }
+            assert!(requests.is_empty());
+            if cancel_group {
+                registry.register("group recovery fixture".into(), 2).await;
+            }
+            assert_eq!(group.await, (!cancel_group).then_some(()));
+            assert!(!admission.is_open());
+            if !cancel_group {
+                let (_, index, recovered) = children.try_recv().unwrap();
+                assert_eq!(index, 0);
+                assert_eq!(
+                    recovered.payload.as_ref(),
+                    &raw[0][erasure_coding::SPAN_SIZE..]
+                );
+            }
+            assert!(children.is_empty());
+            assert!(requests.is_empty());
+            late.chan.send(raw[2].clone());
+            assert_eq!(cached_raw_chunk(&references[2]), Some(raw[2].clone()));
+        }
+    }
+
+    #[wasm_bindgen_test]
+    async fn cached_join_drains_children_after_its_final_group_completes() {
+        let expected = [vec![0x31; CHUNK_SIZE], vec![0xa7; CHUNK_SIZE]].concat();
+        let mut references = Vec::new();
+        for payload in expected.chunks(CHUNK_SIZE) {
+            let raw = plain_chunk(payload);
+            let address = crate::content_address(&raw);
+            references.extend_from_slice(&address);
+            remember_raw_chunk(address, raw);
+        }
+        let root = DecodedJoinChunk {
+            level: RedundancyLevel::None,
+            span: expected.len() as u64,
+            payload: Bytes::from(references),
+        };
+        let (chunks, requests) = crate::chunk_retrieve_channel();
+        let span_prefix = root.span.to_le_bytes();
+        for (length, prefix) in [
+            (expected.len(), &[][..]),
+            (expected.len(), span_prefix.as_slice()),
+            (CHUNK_SIZE, span_prefix.as_slice()),
+        ] {
+            let result = retrieve_data_range_from_root(
+                root.clone(),
+                0,
+                length as u64 - 1,
+                false,
+                &chunks,
+                prefix,
+                None,
+            )
+            .await;
+            assert_eq!(result, Some([prefix, &expected[..length]].concat()));
+        }
+        assert_eq!(
+            crate::bzz_stream::retrieve_embedded_data(&0_u64.to_le_bytes(), false, &chunks).await,
+            Some(0_u64.to_le_bytes().to_vec())
+        );
+        assert!(requests.is_empty());
+    }
+
+    #[wasm_bindgen_test]
+    fn raw_reply_drop_success_and_stale_drop_settle_only_their_own_flight() {
+        let raw = plain_chunk(b"direct raw completion contract");
+        let address = crate::content_address(&raw);
+        let (chunks, requests) = crate::chunk_retrieve_channel();
+        let (results, incoming) = mpsc::unbounded();
+        let cancel = None;
+        let mut queue = RawFetchQueue::new(&chunks, &results, &cancel);
+        queue.queue_data_shard(4, &address, RetrieveHedgeDemand::Ordinary);
+        let request = requests.try_recv().unwrap();
+        let crate::ChunkRetrieveReply::Raw(completion) = request.chan else {
+            panic!("raw request must own its completion");
+        };
+        let stale = RawFetchCompletion {
+            key: completion.key.clone(),
+            flight_id: completion.flight_id,
+        };
+        drop(completion);
+        let failed = incoming.try_recv().unwrap();
+        assert_eq!(failed.index, 4);
+        assert!(failed.chunk.is_empty());
+
+        queue.queue_data_shard(5, &address, RetrieveHedgeDemand::Ordinary);
+        let request = requests.try_recv().unwrap();
+        drop(stale);
+        assert!(incoming.try_recv().is_err());
+        request.chan.send(raw.clone());
+        let success = incoming.try_recv().unwrap();
+        assert_eq!(success.index, 5);
+        assert_eq!(success.chunk, raw);
+        assert_eq!(success.chunk.as_ptr(), raw.as_ptr());
+        assert!(success.canonical_cac);
+        assert!(incoming.try_recv().is_err());
+
+        drop(requests);
+        queue.queue_data_shard(6, &[0x6f; HASH_SIZE], RetrieveHedgeDemand::Ordinary);
+        let rejected = incoming.try_recv().unwrap();
+        assert_eq!(rejected.index, 6);
+        assert!(rejected.chunk.is_empty());
+    }
+
+    #[wasm_bindgen_test]
+    fn channel_reply_drop_remains_distinct_from_confirmed_empty() {
+        let (sender, mut receiver) = oneshot::channel();
+        drop(crate::ChunkRetrieveReply::Channel(sender));
+        assert!(receiver.try_recv().is_err());
+
+        let (sender, mut receiver) = oneshot::channel();
+        crate::ChunkRetrieveReply::Channel(sender).send(Bytes::new());
+        assert_eq!(receiver.try_recv(), Ok(Some(Vec::new())));
+    }
+
+    #[wasm_bindgen_test]
+    fn decoded_cache_lru_reuses_the_stored_bytes_key() {
+        let reference = vec![0x3c; HASH_SIZE];
+        let mut cache = DecodedChunkCache::default();
+        cache.insert(reference.clone(), Some(Bytes::from_static(b"raw")), None);
+        assert!(cache.get_decoded(&reference, false).is_none());
+        assert!(cache.chunks[reference.as_slice()].decoded.is_none());
+
+        let stored_key_ptr = cache
+            .chunks
+            .get_key_value(reference.as_slice())
+            .expect("slice lookup should find the Bytes key")
+            .0
+            .as_ptr();
+        assert_eq!(cache.chunks.back().unwrap().0.as_ptr(), stored_key_ptr);
+
+        cache.insert(reference.clone(), Some(Bytes::from_static(b"ignored")), None);
+        assert_eq!(cache.chunks.back().unwrap().0.as_ptr(), stored_key_ptr);
+        assert_eq!(
+            cache.get_raw(&reference).as_deref(),
+            Some(b"raw".as_slice())
+        );
+        assert_eq!(cache.chunks.back().unwrap().0.as_ptr(), stored_key_ptr);
+    }
+
+    #[wasm_bindgen_test]
+    fn decoded_cache_evicts_the_oldest_entry_after_raw_and_failed_decode_hits() {
+        let reference = |index: usize| {
+            let mut key = vec![0; HASH_SIZE];
+            key[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            key
+        };
+        let mut cache = DecodedChunkCache::default();
+        for index in 0..RETRIEVE_DECODED_CHUNK_CACHE_ENTRIES {
+            cache.insert(reference(index), Some(Bytes::from_static(b"raw")), None);
+        }
+        assert!(cache.get_decoded(&reference(0), true).is_none());
+        assert!(cache.get_raw(&reference(1)).is_some());
+        cache.insert(
+            reference(RETRIEVE_DECODED_CHUNK_CACHE_ENTRIES),
+            Some(Bytes::from_static(b"next")),
+            None,
+        );
+        assert_eq!(cache.chunks.len(), RETRIEVE_DECODED_CHUNK_CACHE_ENTRIES);
+        assert!(cache.get_raw(&reference(0)).is_some());
+        assert!(cache.get_raw(&reference(1)).is_some());
+        assert!(cache.get_raw(&reference(2)).is_none());
+    }
+
+    #[wasm_bindgen_test]
+    fn unencrypted_decoded_payload_shares_the_cached_raw_backing() {
+        let raw = plain_chunk(b"cat");
+        let mut cache = DecodedChunkCache::default();
+        cache.insert(vec![0; HASH_SIZE], Some(raw.clone()), None);
+        let (decoded, cached_raw) = cache.get_decoded(&[0; HASH_SIZE], true).unwrap();
+
+        assert_eq!(decoded.payload.as_ref(), b"cat");
+        assert_eq!(
+            raw.as_ptr().wrapping_add(erasure_coding::SPAN_SIZE),
+            decoded.payload.as_ptr()
+        );
+        assert_eq!(cached_raw.unwrap().as_ptr(), raw.as_ptr());
+        let (hit, omitted_raw) = cache.get_decoded(&[0; HASH_SIZE], false).unwrap();
+        assert_eq!(hit.payload.as_ptr(), decoded.payload.as_ptr());
+        assert!(omitted_raw.is_none());
+        cache.chunks.clear();
+        cache.insert(vec![0; HASH_SIZE], None, Some(decoded));
+        let (_, missing_raw) = cache.get_decoded(&[0; HASH_SIZE], true).unwrap();
+        assert!(missing_raw.is_none());
+    }
+
+    #[wasm_bindgen_test]
+    fn zero_waiter_late_success_caches_every_full_reference_owned_by_the_flight() {
+        let raw = plain_chunk(b"late raw cache payload");
+        let expected_cac = crate::content_address(&raw);
+        let plain_reference = expected_cac.clone();
+        let mut encrypted_reference = expected_cac.clone();
+        encrypted_reference.extend_from_slice(&[0x5a; HASH_SIZE]);
+        let key = RawFetchKey::new(usize::MAX - 17, &expected_cac, &expected_cac, &None);
+        assert!(key.expected_cac.is_none());
+        let (result_chan, _result_in) = mpsc::unbounded();
+        let registration = RAW_FETCH_FLIGHTS.with(|flights| {
+            flights.borrow_mut().register(
+                key.clone(),
+                RawFetchWaiter {
+                    index: 0,
+                    result_chan,
+                },
+                || RawFetchShared::new(RetrieveHedgeDemand::Ordinary),
+                |shared| {
+                    shared.remember_cache_reference(Some(&plain_reference));
+                    shared.remember_cache_reference(Some(&plain_reference));
+                    shared.remember_cache_reference(Some(&encrypted_reference));
+                    assert_eq!(shared.cache_references.len(), 2);
+                    assert!(shared.admission.try_claim_physical_attempt());
+                },
+            )
+        });
+        remove_raw_fetch_waiter(&key, registration.flight_id, registration.waiter_id);
+
+        RawFetchCompletion {
+            key,
+            flight_id: registration.flight_id,
+        }
+        .send(raw.clone());
+        assert_eq!(
+            cached_raw_chunk(&plain_reference).as_deref(),
+            Some(raw.as_ref())
+        );
+        assert_eq!(
+            cached_raw_chunk(&encrypted_reference).as_deref(),
+            Some(raw.as_ref())
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/support/retrieval_credit.rs"]
+mod credit_tests;

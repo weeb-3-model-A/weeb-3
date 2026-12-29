@@ -454,3 +454,112 @@ pub(crate) async fn get_price_from_oracle_in_window() -> Option<(U256, U256)> {
     let deduction = abi_uint(&bytes, 32).ok()?;
     (!price.is_zero()).then_some((price, deduction))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::Signature;
+    use wasm_bindgen_test::wasm_bindgen_test;
+    use web3::ethabi::Token;
+
+    #[wasm_bindgen_test]
+    fn fixed_word_calls_preserve_contract_calldata() {
+        use crate::on_chain_conventions::abi_call;
+        use web3::ethabi::ParamType;
+        for json in [
+            &include_bytes!("postagestamp.json")[..],
+            &include_bytes!("sbzz.json")[..],
+            &include_bytes!("factory.json")[..],
+            &include_bytes!("simple_swap.json")[..],
+            &include_bytes!("priceoracle.json")[..],
+        ] {
+            let original = web3::ethabi::Contract::load(json).unwrap();
+            for function in original.functions() {
+                let input: Vec<_> = function
+                    .inputs
+                    .iter()
+                    .map(|param| match param.kind {
+                        ParamType::Address => Token::Address(Address::from([0x12; 20])),
+                        ParamType::Uint(_) => Token::Uint(123.into()),
+                        ParamType::Bool => Token::Bool(true),
+                        ParamType::FixedBytes(32) => Token::FixedBytes(vec![0xab; 32]),
+                        _ => panic!("unexpected fixed-word input"),
+                    })
+                    .collect();
+                let words = input
+                    .iter()
+                    .map(|token| match token {
+                        Token::Address(address) => address_word(*address),
+                        Token::Uint(value) => uint_word(*value),
+                        Token::Bool(value) => uint_word(U256::from(u8::from(*value))),
+                        Token::FixedBytes(bytes) => bytes.as_slice().try_into().unwrap(),
+                        _ => unreachable!(),
+                    })
+                    .collect::<Vec<_>>();
+                let signature = format!(
+                    "{}({})",
+                    function.name,
+                    function
+                        .inputs
+                        .iter()
+                        .map(|param| param.kind.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+                assert_eq!(
+                    abi_call(&signature, &words),
+                    function.encode_input(&input).unwrap()
+                );
+            }
+        }
+    }
+
+    const PRIVATE_KEY: [u8; 32] = [1; 32];
+    const EXPECTED_SIGNATURE: &str = "59914b4bd53a81a73a6e28ddff40ee0457b99d824cce48ee2c68eeacd7df6dfd42589fcee1a12a0799217b1cc797c67d9ff0f9be1386fcc2b2c3e17474318e121c";
+
+    fn fixture() -> (PrivateKeySigner, Cheque) {
+        let wallet = PrivateKeySigner::from_slice(&PRIVATE_KEY).expect("fixture private key");
+        let cheque = Cheque {
+            chequebook: Address::from_slice(&[0x11; 20]),
+            beneficiary: Address::from_slice(&[0x22; 20]),
+            cumulative_payout: U256::from_dec_str("12345678901234567890").expect("fixture payout"),
+        };
+        (wallet, cheque)
+    }
+
+    #[wasm_bindgen_test]
+    fn cheque_signature_is_the_stable_ethers_compatible_65_byte_value() {
+        let (wallet, cheque) = fixture();
+        let signer = ChequeSigner::new(wallet.clone(), 100);
+        let signature = signer.sign(&cheque).expect("sign cheque");
+
+        assert_eq!(signature.len(), 65);
+        assert!(matches!(signature[64], 27 | 28));
+        assert_eq!(hex::encode(&signature), EXPECTED_SIGNATURE);
+
+        let signature = Signature::from_raw(&signature).expect("parse signature");
+        assert_eq!(
+            signature
+                .recover_address_from_prehash(&signer.digest(&cheque).into())
+                .expect("recover signer")
+                .as_slice(),
+            wallet.address().as_bytes()
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn cheque_json_keeps_the_exact_bee_wire_shape() {
+        let (wallet, cheque) = fixture();
+        let expected_signature = BASE64.encode(hex::decode(EXPECTED_SIGNATURE).unwrap());
+        let client = ChequebookClient::new(cheque.chequebook, wallet, 100);
+        let encoded = client
+            .prepare_emit_cheque_bytes(cheque.beneficiary, cheque.cumulative_payout)
+            .expect("encode cheque");
+        assert_eq!(
+            String::from_utf8(encoded).unwrap(),
+            format!(
+                r#"{{"Chequebook":"0x1111111111111111111111111111111111111111","Beneficiary":"0x2222222222222222222222222222222222222222","CumulativePayout":12345678901234567890,"Signature":"{expected_signature}"}}"#
+            )
+        );
+    }
+}

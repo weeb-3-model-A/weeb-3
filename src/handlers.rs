@@ -561,3 +561,172 @@ async fn pushsync_exchange(
     (receipt.err.is_empty() && receipt.address == delivery.address && !receipt.signature.is_empty())
         .then_some(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    async fn refresh_deadline_before_dispatch_is_terminal_but_stale_session_is_not() {
+        let wings = crate::Wings::default();
+        let peer = PeerId::random();
+        let connection = ConnectionId::new_unchecked(51);
+        crate::record_physical_connection_established(&wings.physical_connections, &peer, connection);
+        let capture = || OutboundProtocolSession::capture(peer, connection, wings.physical_connections.clone()).unwrap();
+        let stale = capture();
+        // Never poll the behaviour: stream negotiation and payment cannot begin.
+        let behaviour = libp2p_stream::Behaviour::new();
+        assert_eq!(
+            refresh_handler(peer, 1, behaviour.new_control(), capture()).await,
+            RefreshmentOutcome::TimedOut,
+        );
+        crate::record_physical_connection_closed(&wings.physical_connections, &peer, connection);
+        assert_eq!(
+            refresh_handler(peer, 1, behaviour.new_control(), stale).await,
+            RefreshmentOutcome::NotDispatched,
+        );
+    }
+
+    #[wasm_bindgen_test]
+    async fn retrieval_timeout_retirement_preserves_settlement_ownership() {
+        let wings = crate::Wings::default();
+        let peer = PeerId::random();
+        let connection = ConnectionId::new_unchecked(54);
+        let account = crate::get_or_create_accounting_peer(&wings, peer);
+        account.borrow_mut().connection_id = Some(connection);
+        account.borrow_mut().threshold = 10;
+        account.borrow_mut().reserve = 2;
+        let (outgoing, incoming) = mpsc::bounded(1);
+        let retire = |connection| crate::accounting::retire_timed_out_session(&account, connection, &outgoing);
+
+        // A replacement session must reject retirement claimed for its predecessor.
+        account.borrow_mut().connection_id = Some(ConnectionId::new_unchecked(55));
+        retire(connection);
+        assert!(incoming.is_empty() && !account.borrow().refresh_scheduled);
+        account.borrow_mut().connection_id = Some(connection);
+
+        account.borrow_mut().refresh_scheduled = true;
+        retire(connection);
+        assert!(incoming.is_empty() && account.borrow().refresh_scheduled);
+        account.borrow_mut().refresh_scheduled = false;
+        retire(ConnectionId::new_unchecked(53));
+        assert!(incoming.is_empty() && !account.borrow().refresh_scheduled);
+
+        retire(connection);
+        retire(connection);
+        // A successful reserved delivery must settle without scheduling a competing refresh.
+        crate::apply_credit(&account, 1, &outgoing);
+        let (queued_peer, queued_account, queued_connection, action) = incoming.try_recv().unwrap();
+        assert_eq!((queued_peer, queued_connection), (peer, connection));
+        assert!(std::sync::Arc::ptr_eq(&queued_account, &account));
+        assert!(matches!(action, crate::accounting::RefreshmentAction::Retire));
+        assert!(incoming.is_empty() && account.borrow().refresh_scheduled);
+        assert_eq!((account.borrow().reserve, account.borrow().balance), (1, 1));
+        assert_eq!(account.borrow().connection_id, Some(connection));
+
+        for closed in [false, true] {
+            let (outgoing, incoming) = mpsc::bounded(1);
+            if closed { drop(incoming); } else {
+                assert!(outgoing.try_send((peer, account.clone(), connection,
+                    crate::accounting::RefreshmentAction::Refresh)).is_ok());
+            }
+            account.borrow_mut().refresh_scheduled = false;
+            crate::accounting::retire_timed_out_session(&account, connection, &outgoing);
+            assert!(!account.borrow().refresh_scheduled);
+            assert_eq!(account.borrow().connection_id, Some(connection));
+        }
+    }
+
+    #[wasm_bindgen_test]
+    async fn retiring_refresh_drains_only_its_original_accounting_session() {
+        let client = crate::Weeb3::new();
+        let peer = PeerId::random();
+        let old = ConnectionId::new_unchecked(52);
+        let replacement = ConnectionId::new_unchecked(53);
+        let account = crate::get_or_create_accounting_peer(&client.wings, peer);
+        account.borrow_mut().connection_id = Some(old);
+        account.borrow_mut().reserve = 1;
+        client.wings.connected_peers.lock().await.insert(peer, PeerFile {
+            peer_id: peer, overlay: [0; 32], beneficiary: Address::zero(),
+            connection_attempt_id: 1, connection_id: old,
+        });
+        client.wings.ongoing_cheques.lock().await.insert(peer, (1, 1));
+        let retiring = crate::quiesce_drain_and_close_accounting_session(
+            &client.wings, &client.swarm, peer, &account, old,
+        );
+        libp2p::futures::pin_mut!(retiring);
+        assert!(libp2p::futures::poll!(&mut retiring).is_pending());
+        assert_eq!(account.borrow().connection_id, None);
+        assert_eq!(crate::reserve(&account, 1), None);
+        client.wings.accounting_peers.borrow_mut().remove(&peer);
+        let successor = crate::get_or_create_accounting_peer(&client.wings, peer);
+        successor.borrow_mut().connection_id = Some(replacement);
+        successor.borrow_mut().reserve = 7;
+        client.wings.connected_peers.lock().await.get_mut(&peer).unwrap().connection_id = replacement;
+        crate::cancel_reserve(&account, 1);
+        assert!(libp2p::futures::poll!(&mut retiring).is_pending());
+        client.wings.ongoing_cheques.lock().await.remove(&peer);
+        crate::ACCOUNTING_DRAINED.notify(usize::MAX);
+        retiring.await;
+        // A late completion for the old session must also leave its replacement alone.
+        crate::quiesce_drain_and_close_accounting_session(
+            &client.wings, &client.swarm, peer, &account, old,
+        ).await;
+        let successor = successor.borrow();
+        assert_eq!(successor.connection_id, Some(replacement));
+        assert_eq!(successor.reserve, 7);
+    }
+
+    #[wasm_bindgen_test]
+    fn delivery_preserves_protobuf_fields_and_empty_data() {
+        let fixtures: &[(&[u8], &[u8])] = &[
+            (b"", b""),
+            (b"\x0a\x03cat", b"cat"),
+            (b"\x12\x03\x01\x02\x03\x0a\x03cat\x20\x07", b"cat"),
+            (b"\x0a\x03cat\x12\x03\x01\x02\x03\x1a\x03err", b"cat"),
+            (b"\x1a\x03err", b""),
+            (b"\x0a\x03cat\x0a\x03dog", b"dog"),
+        ];
+        for (frame, expected) in fixtures {
+            assert_eq!(
+                decode_retrieval_delivery(frame.to_vec()).as_deref(),
+                Some(*expected)
+            );
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn delivery_rejects_truncated_and_invalid_fields() {
+        let fixtures: &[&[u8]] = &[
+            b"\x0a\x03ca",
+            b"\x0a\x80",
+            b"\x0a\x03cat\x12\x03\x01\x02",
+            b"\x0a\x03cat\x1a\x03er",
+            b"\x0a\x03cat\x1a\x01\xff",
+            b"\x00",
+        ];
+        for frame in fixtures {
+            assert!(decode_retrieval_delivery(frame.to_vec()).is_none());
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn delivery_reuses_frame_allocation_after_dropping_stamp() {
+        let mut frame = Vec::with_capacity(4214);
+        frame.extend_from_slice(b"\x0a\x80\x20");
+        frame.extend(std::iter::repeat_n(0xab, 4096));
+        frame.extend_from_slice(b"\x12\x71");
+        frame.extend(std::iter::repeat_n(0xcd, 113));
+        let allocation = frame.as_ptr();
+        let capacity = frame.capacity();
+
+        let data = decode_retrieval_delivery(frame).unwrap();
+
+        assert_eq!(data, vec![0xab; 4096]);
+        assert_eq!(data.as_ptr(), allocation.wrapping_add(3));
+        let data = Vec::from(data);
+        assert_eq!(data.as_ptr(), allocation);
+        assert_eq!(data.capacity(), capacity);
+    }
+}

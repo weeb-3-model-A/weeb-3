@@ -240,3 +240,84 @@ async fn get_static_snippet(
 async fn get_404() -> Result<impl IntoResponse, StatusCode> {
     html_response("404.html")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_documents_are_not_cached_and_expose_the_build_version() {
+        for path in ["index.html", "example.html", "hls-stream-example.html", "404.html"] {
+            let response = html_response(path).unwrap().into_response();
+            assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+            assert_eq!(
+                response.headers()[WEEB3_BUILD_VERSION_HEADER],
+                EMBEDDED_ASSET_BUILD_VERSION
+            );
+        }
+        assert_eq!(
+            html_response("missing.html").err(),
+            Some(StatusCode::NOT_FOUND)
+        );
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn embedded_assets_negotiate_compression_without_breaking_cache_or_range_requests() {
+        let path = "worker.js";
+        let encoding = StaticFiles::compressed(path).unwrap().content_encoding();
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT_ENCODING, encoding.parse().unwrap());
+
+        let compressed = embedded_asset_response(&headers, path, "text/javascript").unwrap();
+        assert_eq!(compressed.status(), StatusCode::OK);
+        assert_eq!(compressed.headers()[CONTENT_ENCODING], encoding);
+        assert_eq!(compressed.headers()[CONTENT_TYPE], "text/javascript");
+        assert_eq!(compressed.headers()[ETAG], EMBEDDED_ASSET_ETAG);
+        assert_eq!(compressed.headers()[VARY], "Accept-Encoding");
+
+        headers.insert(RANGE, "bytes=0-15".parse().unwrap());
+        let ranged = embedded_asset_response(&headers, path, "text/javascript").unwrap();
+        assert_eq!(ranged.status(), StatusCode::OK);
+        assert!(!ranged.headers().contains_key(CONTENT_ENCODING));
+
+        headers.remove(RANGE);
+        headers.insert(IF_NONE_MATCH, EMBEDDED_ASSET_ETAG.parse().unwrap());
+        let current = embedded_asset_response(&headers, path, "text/javascript").unwrap();
+        assert_eq!(current.status(), StatusCode::NOT_MODIFIED);
+        assert!(!current.headers().contains_key(CONTENT_ENCODING));
+
+        assert_eq!(
+            embedded_asset_response(&headers, "missing.js", "text/javascript").unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_embedded_assets_use_the_identity_fallback() {
+        let mut headers = HeaderMap::new();
+        let path = "worker.js";
+
+        let response = embedded_asset_response(&headers, path, "text/javascript").unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key(CONTENT_ENCODING));
+
+        headers.insert(IF_NONE_MATCH, EMBEDDED_ASSET_ETAG.parse().unwrap());
+        let current = embedded_asset_response(&headers, path, "text/javascript").unwrap();
+        assert_eq!(current.status(), StatusCode::NOT_MODIFIED);
+
+        assert_eq!(
+            embedded_asset_response(&headers, "missing.js", "text/javascript").unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn zero_quality_disables_embedded_compression() {
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT_ENCODING, "deflate;q=0, gzip".parse().unwrap());
+        assert!(!accepts_content_encoding(&headers, "deflate"));
+    }
+
+}

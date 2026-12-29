@@ -2092,3 +2092,7 @@ pub(super) fn set_state(media: &HtmlMediaElement, state: &str, message: &str) {
     status.set_text_content(notice.then_some(message));
     status.toggle_attribute_with_force("hidden", !notice).ok();
 }
+
+#[cfg(test)]
+#[path = "../../tests/support/hls_player.rs"]
+mod tests;

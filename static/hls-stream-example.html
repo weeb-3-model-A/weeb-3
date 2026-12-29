@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>weeb-3 npm HLS resolution example</title>
+    <script type="importmap">
+      {
+        "imports": {
+          "hls.js": "https://cdn.jsdelivr.net/npm/hls.js@1.6.8/dist/hls.mjs"
+        }
+      }
+    </script>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font-family: system-ui, sans-serif;
+      }
+      body {
+        margin: 1rem;
+      }
+      header p {
+        max-width: 72ch;
+      }
+      video {
+        display: block;
+        width: min(100%, 72rem);
+        max-height: 75vh;
+        background: #000;
+      }
+      nav {
+        display: flex;
+        gap: 0.5rem;
+        margin-top: 0.75rem;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Swarm HLS archive</h1>
+      <p>
+        Play a multi-resolution archive through the npm client. Every five seconds,
+        this example selects a resolution from the connected peer count, moving
+        up or down as it changes. This also replaces manual quality selections.
+      </p>
+      <p id="status" role="status">Loading the weeb-3 npm client...</p>
+    </header>
+    <main>
+      <video id="stream" controls autoplay muted playsinline></video>
+      <nav aria-label="Stream position">
+        <button id="beginning" type="button">From beginning</button>
+        <button id="live" type="button">Live</button>
+      </nav>
+    </main>
+
+    <script type="module">
+      import init, { Weeb3No103 } from "/weeb-3/weeb_3.js";
+
+      const parameters = new URLSearchParams(location.search);
+      const owner = parameters.get("owner") || "2ac5d080dafd13b6ec1d25a4ca78102d45d2d9e4";
+      const topic = parameters.get("topic") || "b193bf5c-4df2-457f-8524-e370315f29de";
+      const byId = id => document.getElementById(id);
+      const status = byId("status");
+      const video = byId("stream");
+      const connectionLimits = [90, 60, 30]; // Highest, then one resolution lower below each limit.
+      let attachRequest = 0;
+      let streamReady = false;
+
+      function resolutionForConnections(levels, connections) {
+        const resolutions = levels.filter(level => level.height > 0)
+          .sort((a, b) => b.height - a.height || b.bitrate - a.bitrate)
+          .filter((level, index, sorted) => index === 0 || level.height !== sorted[index - 1].height);
+        const rank = connectionLimits.filter(limit => connections < limit).length;
+        return resolutions[Math.min(rank, resolutions.length - 1)];
+      }
+
+      try {
+        await init();
+        const scope = location.pathname.startsWith("/weeb-3/") ? "/weeb-3/" : "/";
+        const node = new Weeb3No103(undefined, scope);
+        node.start();
+
+        async function updateResolution() {
+          const request = attachRequest;
+          try {
+            if (!streamReady || video.paused || video.ended) return;
+            const connections = await node.connectionCount();
+            if (request !== attachRequest || video.paused || video.ended) return;
+            const { levels, selectedLevel, currentLevel } = node.streamQuality(video);
+            if (selectedLevel >= 0 && selectedLevel !== currentLevel) return;
+            const current = levels.find(level => level.level === currentLevel);
+            const target = resolutionForConnections(levels, connections);
+            if (current && target && target.height !== current.height) {
+              node.setStreamQuality(video, target.level);
+            }
+          } catch {
+            // Retry when the worker or player is ready, including after a seek.
+          } finally {
+            setTimeout(updateResolution, 5000);
+          }
+        }
+        setTimeout(updateResolution, 5000);
+
+        async function attach(start) {
+          const request = ++attachRequest;
+          streamReady = false;
+          status.textContent = `Opening the stream from ${start}...`;
+          try {
+            await node.attachStream(video, owner, topic, start);
+            if (request !== attachRequest) return;
+            streamReady = true;
+            status.textContent = `Stream attached from ${start}; loading playback...`;
+          } catch (error) {
+            if (request !== attachRequest) return;
+            status.textContent = `Could not open the stream: ${error.message || error}`;
+            console.error(error);
+          }
+        }
+
+        byId("beginning").onclick = () => attach("beginning");
+        byId("live").onclick = () => attach("live");
+        await attach(parameters.get("start") === "live" ? "live" : "beginning");
+      } catch (error) {
+        status.textContent = `Could not initialize weeb-3: ${error.message || error}`;
+        console.error(error);
+      }
+    </script>
+  </body>
+</html>
