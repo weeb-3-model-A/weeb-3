@@ -1,0 +1,120 @@
+[package]
+name = "weeb_3"
+version = "0.0.0"
+edition = "2024"
+description = "A Swarm client for browsers"
+license = "MIT"
+repository = "https://github.com/lat-murmeldjur/weeb-3"
+homepage = "https://github.com/lat-murmeldjur/weeb-3#readme"
+
+[[bin]]
+name = "weebery"
+path = "src/main.rs"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+model-a-release = []
+
+[profile.release]
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.release.package]
+weeb_3 = { opt-level = "z" }
+k256 = { opt-level = "s" }
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-Oz", "--all-features", "--converge"]
+
+[build-dependencies]
+prost-build = "0.14.4"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+axum = { git = "https://github.com/tokio-rs/axum.git", default-features = false, features = ["original-uri"] }
+axum-server = { git = "https://github.com/programatik29/axum-server.git", features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rust-embed = { version = "8.7.1", features = ["compression", "include-exclude"] }
+tokio = { version = "1.38.0", default-features = false, features = ["macros", "net", "rt"] }
+tower-http = { git = "https://github.com/tower-rs/tower-http.git", features = ["cors"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+k256 = { version = "0.13.4", default-features = false, features = ["ecdsa", "std"] }
+async-std = { git = "https://github.com/async-rs/async-std.git" }
+bytes = "1.12"
+event-listener = "5.4.1"
+futures = "0.3.33"
+hashlink = "0.12.2"
+libp2p = { git = "https://github.com/libp2p/rust-libp2p.git", features = [
+    "ecdsa",
+    "identify",
+    "macros",
+    "noise",
+    "ping",
+    "yamux",
+] }
+libp2p-stream = { git = "https://github.com/libp2p/rust-libp2p.git" }
+prost = "0.14.4"
+rand = "0.10"
+send_wrapper = { version = "0.6", features = ["futures"] }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1"
+tracing = { version = "0.1", default-features = false, features = ["release_max_level_off"] }
+wasm-bindgen = "0.2.100"
+wasm-bindgen-futures = "0.4.50"
+js-sys = { version = "0.3.77" }
+web-sys = { version = "0.3.77", features = [
+  'console',
+  'Blob',
+  'BlobPropertyBag',
+  'Document',
+  'DocumentFragment',
+  'Element',
+  'Event',
+  'EventTarget',
+  'File',
+  'FileList',
+  'FilePropertyBag',
+  'History',
+  'Headers',
+  'HtmlButtonElement',
+  'HtmlElement',
+  'HtmlInputElement',
+  'HtmlMediaElement',
+  'HtmlSpanElement',
+  'HtmlSelectElement',
+  'Location',
+  'MediaQueryList',
+  'MessagePort',
+  'MessageChannel',
+  'MessageEvent',
+  'Navigator',
+  'Node',
+  'ServiceWorker',
+  'ServiceWorkerContainer',
+  'ServiceWorkerRegistration',
+  'SharedWorker',
+  'WorkerOptions',
+  'WorkerType',
+  'RegistrationOptions',
+  'RequestInit',
+  'Response',
+  'TimeRanges',
+  'Url',
+  'UrlSearchParams',
+  'Window',
+  'WebSocket',
+  'BinaryType',
+] }
+hex = "0.4.3"
+web3 = { git = "https://github.com/tomusdrw/rust-web3.git", default-features = false, features = ["eip-1193"] }
+tar = { git = "https://github.com/alexcrichton/tar-rs.git" }
+mime_guess = { git = "https://github.com/abonander/mime_guess.git", default-features = false }
+indexed_db_futures = { git = "https://github.com/Alorel/rust-indexed-db.git" }
+base64 = "0.22.1"
+sha2 = "0.10.9"
+async-lock = "3.4.2"

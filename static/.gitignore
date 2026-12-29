@@ -1,0 +1,7 @@
+*
+!.gitignore
+!404.html
+!hls_loader.js
+!index.html
+!service.js
+!worker.js

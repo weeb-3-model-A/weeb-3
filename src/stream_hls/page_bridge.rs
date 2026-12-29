@@ -1,0 +1,284 @@
+use std::{cell::RefCell, rc::Rc, time::Duration};
+
+use futures::future::join;
+use js_sys::Object;
+use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{Element, HtmlMediaElement};
+
+use crate::{
+    interface::{service_worker_controls_bzz_requests, service_worker_scope_protocol_error},
+    js_error_message,
+    shared_runtime::{SharedNodeClient, SharedRuntime, request_object},
+    stream::{
+        begin_result_view_request, replace_stream_result_view, result_view_request_is_current,
+    },
+    stream_conventions::HlsStart,
+    stream_hls::{PreparedHlsFeed, player, protocol::plan_from_js},
+    worker_protocol::{
+        bool_property, integer_property, number_property, property, set_number, set_string,
+        string_property,
+    },
+};
+
+const HLS_PREPARE_TIMEOUT: Duration = Duration::from_secs(250);
+const HLS_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
+
+thread_local! {
+    static ACTIVE_HLS: RefCell<Option<RemoteHlsSession>> = const { RefCell::new(None) };
+    static PENDING_HLS: RefCell<Option<PendingHlsAttempt>> = const { RefCell::new(None) };
+}
+
+struct RemoteHlsSession {
+    id: u64,
+    worker_session: u64,
+    runtime: Rc<SharedRuntime>,
+    network_id: u64,
+    live: bool,
+}
+
+struct PendingHlsAttempt {
+    id: u64,
+    runtime: Rc<SharedRuntime>,
+    network_id: u64,
+}
+
+async fn prepare_hls(
+    client: Rc<SharedNodeClient>,
+    owner: &str,
+    topic: &str,
+    start: HlsStart,
+    view_generation: u64,
+) -> Result<PreparedHlsFeed, String> {
+    let runtime = client.ensure().await?;
+    let network_id = client.network_id();
+    if !result_view_request_is_current(view_generation) {
+        return Err("HLS open was superseded".to_string());
+    }
+    PENDING_HLS.with(|pending| {
+        *pending.borrow_mut() = Some(PendingHlsAttempt {
+            id: view_generation,
+            runtime: runtime.clone(),
+            network_id,
+        });
+    });
+    let request = request_object("WEEB3_HLS_PREPARE", network_id);
+    set_number(&request, "attempt", view_generation as f64);
+    set_string(&request, "owner", owner);
+    set_string(&request, "topic", topic);
+    set_string(
+        &request,
+        "start",
+        if start == HlsStart::Live {
+            "live"
+        } else {
+            "beginning"
+        },
+    );
+    let prepared = runtime
+        .request(&request, Some(HLS_PREPARE_TIMEOUT))
+        .await
+        .and_then(parse_prepare_response);
+    let (prepared, worker_session) = match prepared {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            release_hls_matching(Some(view_generation));
+            return Err(error);
+        }
+    };
+
+    let current = result_view_request_is_current(view_generation)
+        && PENDING_HLS.with(|pending| {
+            pending
+                .borrow_mut()
+                .take_if(|pending| pending.id == view_generation)
+                .is_some()
+        });
+    if !current {
+        notify_abandon(view_generation, &runtime, network_id);
+        return Err("HLS preparation was abandoned".to_string());
+    }
+    ACTIVE_HLS.with(|active| {
+        *active.borrow_mut() = Some(RemoteHlsSession {
+            id: view_generation,
+            worker_session,
+            runtime,
+            network_id,
+            live: start == HlsStart::Live,
+        });
+    });
+    Ok(prepared)
+}
+
+fn parse_prepare_response(response: Object) -> Result<(PreparedHlsFeed, u64), String> {
+    if bool_property(&response, "ok") != Some(true) {
+        return Err(string_property(&response, "error")
+            .unwrap_or_else(|| "SharedWorker HLS preparation failed".to_string()));
+    }
+    let source = string_property(&response, "source")
+        .ok_or("SharedWorker HLS preparation omitted source")?;
+    let plan = plan_from_js(&property(&response, "plan"))
+        .ok_or("SharedWorker returned an invalid HLS plan")?;
+    let session = integer_property(&response, "session")
+        .ok_or("SharedWorker HLS preparation omitted session")?;
+    Ok((
+        PreparedHlsFeed {
+            source,
+            plan,
+            initial_source: string_property(&response, "initialSource"),
+        },
+        session,
+    ))
+}
+
+fn release_hls_matching(view_generation: Option<u64>) -> bool {
+    let active = ACTIVE_HLS.with_borrow_mut(|active| {
+        active.take_if(|active| view_generation.is_none_or(|id| active.id == id))
+    });
+    let pending = PENDING_HLS.with_borrow_mut(|pending| {
+        pending.take_if(|pending| view_generation.is_none_or(|id| pending.id == id))
+    });
+    let owned = active.is_some() || pending.is_some();
+    if let Some(active) = active {
+        let request = request_object("WEEB3_HLS_RELEASE", active.network_id);
+        set_number(&request, "session", active.worker_session as f64);
+        let _ = active.runtime.notify(&request);
+    }
+    if let Some(pending) = pending {
+        notify_abandon(pending.id, &pending.runtime, pending.network_id);
+    }
+    owned
+}
+
+fn notify_abandon(id: u64, runtime: &SharedRuntime, network_id: u64) {
+    let request = request_object("WEEB3_HLS_ABANDON", network_id);
+    set_number(&request, "attempt", id as f64);
+    let _ = runtime.notify(&request);
+}
+
+async fn hls_control(kind: &str, timeout: Duration, configure: impl FnOnce(&Object)) -> Option<Object> {
+    let (runtime, request) = ACTIVE_HLS.with_borrow(|active| {
+        let active = active.as_ref().filter(|active| active.live || kind == "WEEB3_HLS_HISTORY")?;
+        let request = request_object(kind, active.network_id);
+        set_number(&request, "session", active.worker_session as f64);
+        Some((active.runtime.clone(), request))
+    })?;
+    configure(&request);
+    runtime.request(&request, Some(timeout)).await.ok()
+}
+
+pub(super) async fn prepare_history(source: &str, position: f64) -> Option<Result<f64, String>> {
+    let response = hls_control("WEEB3_HLS_HISTORY", HLS_PREPARE_TIMEOUT, |request| {
+        set_string(request, "source", source);
+        set_number(request, "position", position);
+    }).await?;
+    if integer_property(&response, "status") == Some(416) {
+        return Some(Err(string_property(&response, "error")?));
+    }
+    (bool_property(&response, "ok") == Some(true)).then_some(())?;
+    number_property(&response, "timelineOffset").map(Ok)
+}
+
+pub(super) async fn resolve_live_tail_failure(sequence: u64, reference: &str) -> Option<f64> {
+    let response = hls_control("WEEB3_HLS_TAIL_FAILURE", HLS_CONTROL_TIMEOUT, |request| {
+        set_number(request, "sequence", sequence as f64);
+        set_string(request, "reference", reference);
+    }).await?;
+    (bool_property(&response, "ok") == Some(true)).then_some(())?;
+    number_property(&response, "target").filter(|target| target.is_finite() && *target >= 0.0)
+}
+
+pub(crate) async fn attach_hls_feed_player(
+    client: Rc<SharedNodeClient>,
+    player_element: &Element,
+    owner: String,
+    topic: String,
+    start: HlsStart,
+    view_generation: u64,
+) -> Result<&'static str, String> {
+    if !result_view_request_is_current(view_generation) {
+        return Err("HLS open was superseded".to_string());
+    }
+    let loader = JsFuture::from(player::load_hls());
+    let worker_client = client.clone();
+    let worker = async {
+        service_worker_controls_bzz_requests(
+            &worker_client,
+            "HLS feed and segment requests",
+            || result_view_request_is_current(view_generation),
+        )
+        .await
+    };
+    let prepare = async {
+        let prepare = prepare_hls(client, &owner, &topic, start, view_generation);
+        let (worker_ready, prepared) = join(worker, prepare).await;
+        if !result_view_request_is_current(view_generation) {
+            return Err("HLS open was superseded".to_string());
+        }
+        if !worker_ready {
+            return Err(service_worker_scope_protocol_error(
+                "HLS feed and segment requests",
+            ));
+        }
+        prepared
+    };
+    player::play_hls(player_element, prepare, loader, start)
+        .await
+        .map_err(|error| {
+            release_hls_matching(Some(view_generation));
+            format!("Could not initialize HLS: {}", js_error_message(&error))
+        })
+}
+
+pub(crate) async fn open_hls_feed_view(
+    client: Rc<SharedNodeClient>,
+    owner: String,
+    topic: String,
+    start: HlsStart,
+) {
+    let view_generation = begin_result_view_request();
+    let document = web_sys::window().unwrap().document().unwrap();
+    let wrapper = document.create_element("section").unwrap();
+    let player: HtmlMediaElement = document.create_element("video").unwrap().unchecked_into();
+    player.set_controls(true);
+    player.set_autoplay(true);
+    player.set_preload("auto");
+    player.set_attribute("playsinline", "").ok();
+    player
+        .set_attribute("style", "width:90%;max-height:75vh;")
+        .ok();
+    player
+        .set_attribute("aria-label", "Swarm HLS video stream")
+        .ok();
+    player.set_default_muted(true);
+    player.set_muted(true);
+    let status = document.create_element("div").unwrap();
+    status.set_class_name("weeb3-hls-status");
+    status.set_attribute("role", "status").ok();
+    wrapper.append_child(&player).ok();
+    wrapper.append_child(&status).ok();
+    if !replace_stream_result_view(&wrapper, view_generation) {
+        return;
+    }
+    player::set_state(&player, "opening", "Opening stream...");
+    if let Err(error) =
+        attach_hls_feed_player(client, &player, owner, topic, start, view_generation).await
+        && result_view_request_is_current(view_generation)
+    {
+        player::set_state(&player, "error", &error);
+    }
+}
+
+pub(crate) fn release_hls_view(view_generation: Option<u64>) {
+    if release_hls_matching(view_generation) || view_generation.is_none() {
+        if view_generation.is_some_and(result_view_request_is_current) {
+            begin_result_view_request();
+        }
+        player::destroy_current_hls();
+    }
+}
+
+pub(crate) fn release_hls_for_bzz_view(client: &SharedNodeClient) {
+    release_hls_view(None);
+    client.clear_hls_cache();
+}
