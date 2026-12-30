@@ -1,21 +1,14 @@
-# Weeb-3 - A Swarm client for browsers
+# Weeb-3 for decentralized moderation
 
-This is the Model A viewer based on [Weeb-3](https://github.com/lat-murmeldjur/weeb-3)
-by lat-murmeldjur and contributors. See [LICENSE](LICENSE). The source comes from
-[the development fork](https://github.com/WILLFX/weeb-3/tree/8c72c3fe4e37d2980f624e2b708f03e139ccea8b)
-with the local Model A release changes. The browser retrieves apps directly from Swarm.
+[Search](https://weeb-3-model-a.github.io/weeb-3/#/testnet/bzz/ea77dda767ee87b069689a65002d60d8720464f5f972e60eef0dceccb275e18e/isolated-search) · [Publish](https://weeb-3-model-a.github.io/weeb-3/#/testnet/bzz/2095c4c3ea097fe9522e775d19d4600f00d6e589b6d7ab37cd3b2f7b643be3f8/isolated-publisher) · [Review](https://weeb-3-model-a.github.io/weeb-3/#/testnet/bzz/19122d16e7f10d33b32166358e4bf9059de5a4fc9c9c78f3c41b9f8b289ad7d0/isolated-moderator)
+
+This viewer loads [the three apps](https://github.com/WILLFX/decentralized-moderation) directly from Swarm. It checks each app against [approved references and hashes](tools/pins.json) before opening it in a sandbox. Search has read access only. Publisher and Moderator can request specific wallet actions for your approval.
+
+Adapted from [Weeb-3](https://github.com/lat-murmeldjur/weeb-3) by lat-murmeldjur and contributors. [License](LICENSE) · [Browser runtime](static/README.md)
 
 ## Distribution
 
-[Open the viewer](https://weeb-3-model-a.github.io/weeb-3/).
-The trusted origin is `https://weeb-3-model-a.github.io`. Keep that entire origin
-under the same release controls. Only reviewed runtime files belong on `gh-pages`.
-Keep Pages on the root of that branch. Never publish the source tree or the
-contents of `static/` directly.
-
-- [Moderator](https://weeb-3-model-a.github.io/weeb-3/#/testnet/bzz/19122d16e7f10d33b32166358e4bf9059de5a4fc9c9c78f3c41b9f8b289ad7d0/isolated-moderator)
-- [Publisher](https://weeb-3-model-a.github.io/weeb-3/#/testnet/bzz/2095c4c3ea097fe9522e775d19d4600f00d6e589b6d7ab37cd3b2f7b643be3f8/isolated-publisher)
-- [Search](https://weeb-3-model-a.github.io/weeb-3/#/testnet/bzz/ea77dda767ee87b069689a65002d60d8720464f5f972e60eef0dceccb275e18e/isolated-search)
+Keep the entire [viewer origin](https://weeb-3-model-a.github.io/weeb-3/) under the same release controls. Use `main` for source and the root of `gh-pages` for reviewed runtime files only. Never serve this source tree or `static/` as the public viewer.
 
 ## Build the pinned viewer
 
@@ -46,9 +39,4 @@ Review the complete file list, runtime manifest, origin and app pins before
 publishing. A source commit alone does not update the viewer. The optional native
 development server expects local TLS files in `static/`. Keep these out of Git.
 
-## Upstream development files
-
-The original Rust tests live in `src/` and `tests/`. Two suites read the upstream
-Haxe and npm packaging instructions at their original paths. Both jobs in
-`.github/workflows/plain.yml` are disabled. The Haxe helper omits automatic Git
-operations. Use the pinned viewer instructions above for this distribution.
+The [upstream npm interface](README.npm.md) is separate. This repository has no automatic npm or Pages publishing job on `main`.

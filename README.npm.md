@@ -1,13 +1,6 @@
 # Weeb-3 - Browser-side Swarm client library
 
-`weeb-3` is a browser-side Swarm client built in Rust and compiled to WebAssembly.
-The main `weeb-3` project is the full released browser client, published at [lat-murmeldjur.github.io/weeb-3](https://lat-murmeldjur.github.io/weeb-3), where the client is used together with its own interface.
-
-This npm package is the library edition of that same client. Projects can use the API directly, attach Swarm HLS playback to their own media element, or mount the bundled browser interface with `renderInterface(container)`.
-
-Project repository: [github.com/lat-murmeldjur/weeb-3](https://github.com/lat-murmeldjur/weeb-3)
-
-Project site: [lat-murmeldjur.github.io/weeb-3](https://lat-murmeldjur.github.io/weeb-3)
+This reference covers the [upstream Weeb-3 library](https://github.com/lat-murmeldjur/weeb-3). Use it to build a browser client, attach HLS playback or mount the interface with `renderInterface(container)`. The [pinned viewer](README.md) builds separately from source.
 
 ## Installation
 
