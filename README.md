@@ -13,7 +13,7 @@ under the same release controls. Only reviewed runtime files belong on `gh-pages
 Keep Pages on the root of that branch. Never publish the source tree or the
 contents of `static/` directly.
 
-- [Moderator](https://weeb-3-model-a.github.io/weeb-3/#/testnet/bzz/0f103bafe6e623a05d59a7cee851eea277375bc308670b717df79b160f2d49aa/isolated-moderator)
+- [Moderator](https://weeb-3-model-a.github.io/weeb-3/#/testnet/bzz/19122d16e7f10d33b32166358e4bf9059de5a4fc9c9c78f3c41b9f8b289ad7d0/isolated-moderator)
 - [Publisher](https://weeb-3-model-a.github.io/weeb-3/#/testnet/bzz/2095c4c3ea097fe9522e775d19d4600f00d6e589b6d7ab37cd3b2f7b643be3f8/isolated-publisher)
 - [Search](https://weeb-3-model-a.github.io/weeb-3/#/testnet/bzz/ea77dda767ee87b069689a65002d60d8720464f5f972e60eef0dceccb275e18e/isolated-search)
 
