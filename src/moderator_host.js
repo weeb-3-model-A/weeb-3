@@ -145,10 +145,8 @@ const controllers = new Map([
 const caseOnly = new Set(['closeCommitA(uint256)','closeCommitB(uint256)','closeReveal(uint256)',
     'draw(uint256)','cacheOutcome(uint256)','closeChallenge(uint256)','withdrawRefund(uint256)']);
 
-function validScope(contracts) {
-    return Array.isArray(contracts) && contracts.length > 0 && contracts.length <= 32 &&
-        contracts.every(c => typeof c === 'string' && /^0x[0-9a-f]{40}$/.test(c));
-}
+const validScope = ids => Array.isArray(ids) && ids.length > 0 && ids.length <= controllers.size &&
+    new Set(ids).size === ids.length && [...ids].every(c => controllers.has(c));
 
 function approvedTransaction({tx,contract},row,digest) {
     const {stakes,roundBound} = controllers.get(contract) ?? {};
