@@ -614,9 +614,9 @@ function publisherStore(db, live, wallet, digest, push) {
 }
 
 export function attachModerator(frame, html, guidelines, read, current, journalEnabled, digest, publisher, push, search, origin) {
-    if (search && (journalEnabled || digest || publisher || push)) throw Error('INVALID_CAPABILITIES');
-    if (publisher && journalEnabled) throw Error('INVALID_CAPABILITIES');
-    if (push && (!publisher || !digest)) throw Error('INVALID_CAPABILITIES');
+    if ((search && (journalEnabled || digest || publisher || push)) ||
+        (publisher && journalEnabled) || (push && (!publisher || !digest)))
+        throw Error('INVALID_CAPABILITIES');
     const scope = search ? 'weeb3:search:read-v1' : push ? 'weeb3:publisher:uploads-v1' :
         publisher ? (digest?'weeb3:publisher:payments-v1':'weeb3:publisher:read-v1') : 'weeb3:moderator:read-v1';
     if (window !== top || !isSecureContext || location.origin !== origin || !location.pathname.startsWith('/weeb-3/'))
@@ -662,6 +662,7 @@ export function attachModerator(frame, html, guidelines, read, current, journalE
         outstanding++;
         try {
             let result;
+            const grantedRequest = (op, fields) => granted && m.op === op && Object.keys(m).length === fields;
             const opening = !granted && m.op === 'open' && m.ticket === ticket && m.id === 1;
             if (search && opening) {
                 result = {scope, network:10, challenge:m.challenge, guidelines,
@@ -709,21 +710,21 @@ export function attachModerator(frame, html, guidelines, read, current, journalE
                 result = {account,chainId};
             } else if (granted && publisher && m.op !== 'read') {
                 result = await publishing.handle(m);
-            } else if (granted && m.op === 'detectMetaMask' && Object.keys(m).length === 2) {
+            } else if (grantedRequest('detectMetaMask', 2)) {
                 result = wallet.detect();
-            } else if (granted && m.op === 'connectChiado' && Object.keys(m).length === 3 && m.chainId === chiado) {
+            } else if (grantedRequest('connectChiado', 3) && m.chainId === chiado) {
                 result = await wallet.connect();
-            } else if (granted && m.op === 'disconnectModerator' && Object.keys(m).length === 2) {
+            } else if (grantedRequest('disconnectModerator', 2)) {
                 journal?.reset();
                 wallet.reset(false);
                 result = true;
-            } else if (granted && journal && m.op === 'journalOpen' && Object.keys(m).length === 3) {
+            } else if (journal && grantedRequest('journalOpen', 3)) {
                 result = journal.open(m.contracts);
-            } else if (granted && journal && m.op === 'journalAcquire' && Object.keys(m).length === (digest ? 3 : 2)) {
+            } else if (journal && grantedRequest('journalAcquire', digest ? 3 : 2)) {
                 result = await journal.acquire(!!digest && m.consent === true && navigator.userActivation.isActive && !document.hidden);
-            } else if (granted && digest && m.op === 'checkChiado' && Object.keys(m).length === 4) {
+            } else if (digest && grantedRequest('checkChiado', 4)) {
                 result = await journal.check(m,wallet);
-            } else if (granted && digest && m.op === 'submitModerator' && Object.keys(m).length === 7) {
+            } else if (digest && grantedRequest('submitModerator', 7)) {
                 result = await journal.submit(m,wallet,digest);
             } else if (granted && journal && (m.op === 'journalRelease' || m.op === 'journalSave')) {
                 result = await journal.finish(m);
