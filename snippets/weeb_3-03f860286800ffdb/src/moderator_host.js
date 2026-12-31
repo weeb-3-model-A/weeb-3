@@ -81,7 +81,7 @@ function appWallet(live, notify) {
         window.dispatchEvent(new Event('eip6963:requestProvider'));
         return {available:!!candidate(),ambiguous:conflict || new Set(providers.values()).size > 1};
     }
-    async function connect(target = '0x27d8') {
+    async function connect(target = chiado) {
         if (busy || selected || !live() || !navigator.userActivation.isActive || document.hidden)
             return {error:'GESTURE_REQUIRED'};
         if (!detect().available) return {error:'UNAVAILABLE'};
@@ -129,76 +129,66 @@ function appWallet(live, notify) {
         dispose(){window.removeEventListener('eip6963:announceProvider',announce);reset();}};
 }
 
-// Pinned Chiado release and the existing-work deployments bundled by Moderator.
+// Reviewed Chiado controllers. Commit format is independent of new-work permission.
+const chiado = '0x27d8', sepolia = '0xaa36a7';
 const currentModeration = '0xfc4033d802c21123b7227d65ff479fddd8605c09';
 const testToken = '0xf6edbdb55c58f3fb2a4346bea561af3526119dca';
-const registries = new Map([
-    [currentModeration,'0x846069a23ed1d36703ddffbea210a930548bd36c'],
-    ['0x8e9a95205f038eef6d8e817c5b8780f8a7b7a69b','0xf6da05e8ed7340164a2e4ea78089df0c17478be8'],
-    ['0x1fc3c373bb6575e92118095746ee4dde9f653d40','0xddf50f669327b3e4e3981cf12ee77778f00ad1d3'],
-    ['0x006392a3f365c3ed4b2ab39897c6de9e2346cdc8','0x82b6eb1e424bd845af0118f574cf0fbe022a72ca'],
-    ['0x7969b0941d2f41181b85211d95150c3b2501be50','0x48e73d412c7c8a0266ee5a68a1f5b5a1ab4170c4']
+const decemberStakes = '0xf6da05e8ed7340164a2e4ea78089df0c17478be8';
+const controllers = new Map([
+    [currentModeration,{stakes:'0x846069a23ed1d36703ddffbea210a930548bd36c',roundBound:true}],
+    ['0x8e9a95205f038eef6d8e817c5b8780f8a7b7a69b',{stakes:decemberStakes,roundBound:false}],
+    ['0xec77124452fd228ee5672e7557e0e086cfdf2b5d',{stakes:decemberStakes,roundBound:true}],
+    ['0x1fc3c373bb6575e92118095746ee4dde9f653d40',{stakes:'0xddf50f669327b3e4e3981cf12ee77778f00ad1d3',roundBound:false}],
+    ['0x006392a3f365c3ed4b2ab39897c6de9e2346cdc8',{stakes:'0x82b6eb1e424bd845af0118f574cf0fbe022a72ca',roundBound:false}],
+    ['0x7969b0941d2f41181b85211d95150c3b2501be50',{stakes:'0x48e73d412c7c8a0266ee5a68a1f5b5a1ab4170c4',roundBound:false}]
 ]);
 const caseOnly = new Set(['closeCommitA(uint256)','closeCommitB(uint256)','closeReveal(uint256)',
     'draw(uint256)','cacheOutcome(uint256)','closeChallenge(uint256)','withdrawRefund(uint256)']);
 
+const validScope = ids => Array.isArray(ids) && ids.length > 0 && ids.length <= controllers.size &&
+    new Set(ids).size === ids.length && [...ids].every(c => controllers.has(c));
+
 function approvedTransaction({tx,contract},row,digest) {
-    const stakes = registries.get(contract);
+    const {stakes,roundBound} = controllers.get(contract) ?? {};
+    const {action,case_id:id,voter,to,nonce} = row;
     const requireMatch = ok => { if (!ok) throw Error('REQUEST_TRANSACTION_MISMATCH'); };
     requireMatch(stakes && row.contract === contract && row.chain === 10200 &&
         Object.keys(tx).sort().join() === 'chainId,data,from,nonce,to,value' &&
-        tx.chainId === '0x27d8' && tx.value === '0x0' && tx.from === row.voter && tx.to === row.to &&
-        Number.isSafeInteger(row.nonce) && row.nonce >= 0 && tx.nonce === '0x'+row.nonce.toString(16) &&
+        tx.chainId === chiado && tx.value === '0x0' && tx.from === voter && tx.to === to &&
+        Number.isSafeInteger(nonce) && nonce >= 0 && tx.nonce === '0x'+nonce.toString(16) &&
         typeof tx.data === 'string' && /^0x[0-9a-f]{8}([0-9a-f]{64}){0,3}$/.test(tx.data) &&
         digest(tx.data) === row.digest);
-    const word = n => BigInt(n).toString(16).padStart(64,'0');
-    const signature = (sig,count) => requireMatch(tx.data.length === 10+64*count &&
-        tx.data.slice(0,10) === digest(sig).slice(0,10));
-    const arg = i => tx.data.slice(10+64*i,74+64*i);
-    const uint = i => BigInt('0x'+arg(i));
-    const current = contract === currentModeration;
-    if (row.case_id === null) {
-        if (row.action === 'approveStake') {
-            signature('approve(address,uint256)',2);
-            requireMatch(current && tx.to === testToken && arg(0) === word(stakes) && uint(1) === 100000000000000000n);
+    const signature = (sig,count) => tx.data.length === 10+64*count && tx.data.slice(0,10) === digest(sig).slice(0,10);
+    const uint = i => BigInt('0x'+tx.data.slice(10+64*i,74+64*i));
+    if (id === null) {
+        const current = contract === currentModeration;
+        if (action === 'approveStake') {
+            requireMatch(current && to === testToken && signature('approve(address,uint256)',2) &&
+                uint(0) === BigInt(stakes) && uint(1) === 100000000000000000n);
         } else {
-            requireMatch(tx.to === stakes && (row.action === 'withdraw' || (current && row.action === 'stake')));
-            signature(row.action+'()',0);
+            requireMatch(to === stakes && (action === 'withdraw' || (current && action === 'stake')) &&
+                signature(action+'()',0));
         }
     } else {
-        requireMatch(tx.to === contract && /^[1-9][0-9]{0,77}$/.test(row.case_id) && arg(0) === word(row.case_id));
-        switch (row.action) {
-            case 'commit':
-                if (current) {
-                    signature('commit(uint256,uint8,bytes32)',3);
-                    requireMatch(uint(1)<=2n && uint(2)!==0n);
-                } else {
-                    signature('commit(uint256,bytes32)',2);
-                    requireMatch(uint(1)!==0n);
-                }
-                break;
-            case 'reveal':
-                signature('reveal(uint256,uint8,bytes32)',3);
-                requireMatch([1n,2n].includes(uint(1)));
-                break;
-            case 'challenge(uint256,uint8,uint8)':
-                signature(row.action,3);
-                requireMatch(uint(1)<=1n && [1n,2n].includes(uint(2)));
-                break;
-            case 'claim(uint256,address)':
-                signature(row.action,2);
-                requireMatch(arg(1)===word(row.voter));
-                break;
-            case 'expireOutcome(uint256,uint8,uint40)':
-                signature(row.action,3);
-                requireMatch(uint(1)<=2n && uint(2)>0n && uint(2)<(1n<<40n));
-                break;
-            default:
-                requireMatch(caseOnly.has(row.action));
-                signature(row.action,1);
+        requireMatch(to === contract && typeof id === 'string' && /^[1-9][0-9]{0,77}$/.test(id) &&
+            tx.data.length >= 74 && uint(0) === BigInt(id));
+        if (action === 'commit') {
+            requireMatch(roundBound === true
+                ? signature('commit(uint256,uint8,bytes32)',3) && uint(1)<=2n && uint(2)!==0n
+                : roundBound === false && signature('commit(uint256,bytes32)',2) && uint(1)!==0n);
+        } else if (action === 'reveal') {
+            requireMatch(signature('reveal(uint256,uint8,bytes32)',3) && [1n,2n].includes(uint(1)));
+        } else if (action === 'challenge(uint256,uint8,uint8)') {
+            requireMatch(signature(action,3) && uint(1)<=1n && [1n,2n].includes(uint(2)));
+        } else if (action === 'claim(uint256,address)') {
+            requireMatch(signature(action,2) && uint(1) === BigInt(voter));
+        } else if (action === 'expireOutcome(uint256,uint8,uint40)') {
+            requireMatch(signature(action,3) && uint(1)<=2n && uint(2)>0n && uint(2)<(1n<<40n));
+        } else {
+            requireMatch(caseOnly.has(action) && signature(action,1));
         }
     }
-    return {chainId:'0x27d8',from:row.voter,to:row.to,data:tx.data,nonce:tx.nonce,value:'0x0'};
+    return {chainId:chiado,from:voter,to,data:tx.data,nonce:tx.nonce,value:'0x0'};
 }
 
 async function dispatchPayment(provider,tx) {
@@ -260,8 +250,7 @@ function requestJournal(account, live, changed, revoke) {
     return {
         open(contracts) {
             const voter = account();
-            if (!voter || keys.size || !Array.isArray(contracts) || !contracts.length || contracts.length > 32 ||
-                !contracts.every(c => typeof c === 'string' && /^0x[0-9a-f]{40}$/.test(c))) throw Error('INVALID_SCOPE');
+            if (!voter || keys.size || !validScope(contracts)) throw Error('INVALID_SCOPE');
             keys = new Map(contracts.map(c => [c,'weeb3:moderator-requests-v1:10200:'+c+':'+voter.toLowerCase()]));
             return snapshot();
         },
@@ -349,7 +338,6 @@ function requestJournal(account, live, changed, revoke) {
 }
 
 // Publisher-only persistence. Never accept a database name or a wallet method.
-const chiado = '0x27d8', sepolia = '0xaa36a7';
 const sbzz = '0x543ddb01ba47acb11de34891cd86b675f04840db';
 const stampContract = '0xcdfdc3752caaa826fe62531e0000c40546ec56a6';
 function requirePayment(ok) {
@@ -366,7 +354,7 @@ function publishingCall(row,action,from,digest) {
     const contract=row.contract.toLowerCase(), to=row.to.toLowerCase();
     requirePayment(row.publisher===from && row.chainId===10200 && row.action===action &&
         row.state==='requesting' && row.hash===null && row.requestId && row.anchor &&
-        (contract===currentModeration || (action==='refund' && registries.has(contract))));
+        controllers.has(contract) && (contract===currentModeration || action==='refund'));
     const i=row.intent;
     let data;
     if (action==='approve') {
@@ -440,9 +428,9 @@ function publisherStore(db, live, wallet, digest, push) {
     }
     async function snapshot() {
         const voter = wallet.account()?.toLowerCase();
-        if (!voter || wallet.chain() !== '0x27d8' || !ids.length) throw Error('CHIADO_REQUIRED');
+        if (!voter || wallet.chain() !== chiado || !ids.length) throw Error('CHIADO_REQUIRED');
         const rows = await Promise.all(ids.map(async key => [key,await read(key)]));
-        if (!live() || wallet.account()?.toLowerCase() !== voter || wallet.chain() !== '0x27d8') throw Error('CONTEXT_CHANGED');
+        if (!live() || wallet.account()?.toLowerCase() !== voter || wallet.chain() !== chiado) throw Error('CONTEXT_CHANGED');
         return rows;
     }
     function release(name) {
@@ -523,10 +511,9 @@ function publisherStore(db, live, wallet, digest, push) {
             return true;
         }
         if (m.op === 'publisherHistory') {
-            if (!Array.isArray(m.contracts) || !m.contracts.length || m.contracts.length > 32 ||
-                !m.contracts.every(c=>/^0x[0-9a-f]{40}$/.test(c))) throw Error('INVALID_HISTORY_SCOPE');
+            if (!validScope(m.contracts)) throw Error('INVALID_HISTORY_SCOPE');
             const voter = wallet.account()?.toLowerCase();
-            if (!voter || wallet.chain() !== '0x27d8') throw Error('CHIADO_REQUIRED');
+            if (!voter || wallet.chain() !== chiado) throw Error('CHIADO_REQUIRED');
             ids = m.contracts.map(c=>'swarm-publisher-last-10200-'+c+'-'+voter+'-history');
             return snapshot();
         }
@@ -627,9 +614,9 @@ function publisherStore(db, live, wallet, digest, push) {
 }
 
 export function attachModerator(frame, html, guidelines, read, current, journalEnabled, digest, publisher, push, search, origin) {
-    if (search && (journalEnabled || digest || publisher || push)) throw Error('INVALID_CAPABILITIES');
-    if (publisher && journalEnabled) throw Error('INVALID_CAPABILITIES');
-    if (push && (!publisher || !digest)) throw Error('INVALID_CAPABILITIES');
+    if ((search && (journalEnabled || digest || publisher || push)) ||
+        (publisher && journalEnabled) || (push && (!publisher || !digest)))
+        throw Error('INVALID_CAPABILITIES');
     const scope = search ? 'weeb3:search:read-v1' : push ? 'weeb3:publisher:uploads-v1' :
         publisher ? (digest?'weeb3:publisher:payments-v1':'weeb3:publisher:read-v1') : 'weeb3:moderator:read-v1';
     if (window !== top || !isSecureContext || location.origin !== origin || !location.pathname.startsWith('/weeb-3/'))
@@ -675,6 +662,7 @@ export function attachModerator(frame, html, guidelines, read, current, journalE
         outstanding++;
         try {
             let result;
+            const grantedRequest = (op, fields) => granted && m.op === op && Object.keys(m).length === fields;
             const opening = !granted && m.op === 'open' && m.ticket === ticket && m.id === 1;
             if (search && opening) {
                 result = {scope, network:10, challenge:m.challenge, guidelines,
@@ -711,7 +699,7 @@ export function attachModerator(frame, html, guidelines, read, current, journalE
                 }
                 granted = true;
             } else if (granted && publisher && m.op === 'publisherConnect' &&
-                ['0x27d8','0xaa36a7'].includes(m.chainId) && Object.keys(m).length === 3) {
+                [chiado,sepolia].includes(m.chainId) && Object.keys(m).length === 3) {
                 if (!navigator.userActivation.isActive || document.hidden) throw Error('GESTURE_REQUIRED');
                 publishing.reset();
                 wallet.reset(false);
@@ -722,21 +710,21 @@ export function attachModerator(frame, html, guidelines, read, current, journalE
                 result = {account,chainId};
             } else if (granted && publisher && m.op !== 'read') {
                 result = await publishing.handle(m);
-            } else if (granted && m.op === 'detectMetaMask' && Object.keys(m).length === 2) {
+            } else if (grantedRequest('detectMetaMask', 2)) {
                 result = wallet.detect();
-            } else if (granted && m.op === 'connectChiado' && Object.keys(m).length === 3 && m.chainId === '0x27d8') {
+            } else if (grantedRequest('connectChiado', 3) && m.chainId === chiado) {
                 result = await wallet.connect();
-            } else if (granted && m.op === 'disconnectModerator' && Object.keys(m).length === 2) {
+            } else if (grantedRequest('disconnectModerator', 2)) {
                 journal?.reset();
                 wallet.reset(false);
                 result = true;
-            } else if (granted && journal && m.op === 'journalOpen' && Object.keys(m).length === 3) {
+            } else if (journal && grantedRequest('journalOpen', 3)) {
                 result = journal.open(m.contracts);
-            } else if (granted && journal && m.op === 'journalAcquire' && Object.keys(m).length === (digest ? 3 : 2)) {
+            } else if (journal && grantedRequest('journalAcquire', digest ? 3 : 2)) {
                 result = await journal.acquire(!!digest && m.consent === true && navigator.userActivation.isActive && !document.hidden);
-            } else if (granted && digest && m.op === 'checkChiado' && Object.keys(m).length === 4) {
+            } else if (digest && grantedRequest('checkChiado', 4)) {
                 result = await journal.check(m,wallet);
-            } else if (granted && digest && m.op === 'submitModerator' && Object.keys(m).length === 7) {
+            } else if (digest && grantedRequest('submitModerator', 7)) {
                 result = await journal.submit(m,wallet,digest);
             } else if (granted && journal && (m.op === 'journalRelease' || m.op === 'journalSave')) {
                 result = await journal.finish(m);

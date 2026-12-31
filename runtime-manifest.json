@@ -5,12 +5,12 @@
     "origin": "https://weeb-3-model-a.github.io",
     "apps": {
       "moderator": {
-        "root": "19122d16e7f10d33b32166358e4bf9059de5a4fc9c9c78f3c41b9f8b289ad7d0",
+        "root": "62cee85f1499b9e5f634afd8770f6c3ba6fc58da7fb0b3b57ff3f22efed3d8cb",
         "assets": [
           [
             "index.html",
-            1021189,
-            "c1ea803c965de986f6898c9d3db96489525c795d7b9fee7b6c29605bf707c5f0"
+            1040632,
+            "7f3f9ef627e031d85a7f0b1283feab073963079f53a0a373e6c77d42dfe229a6"
           ],
           [
             "MODERATION_GUIDELINES.md",
@@ -20,12 +20,12 @@
         ]
       },
       "publisher": {
-        "root": "2095c4c3ea097fe9522e775d19d4600f00d6e589b6d7ab37cd3b2f7b643be3f8",
+        "root": "f78e6cc3c76c506ecef10754410a24281740165513a8eae62b12da0ca63a7f9f",
         "assets": [
           [
             "index.html",
-            985582,
-            "74a888204cecfc3757ec2ff426d42a132693e7672f3c579386efcb45406a211a"
+            992434,
+            "b373498bc8cd478d2008e0b0d050a7ac9b74aaa6b459336efd7e9a1c2af51ffc"
           ],
           [
             "MODERATION_GUIDELINES.md",
@@ -35,12 +35,12 @@
         ]
       },
       "search": {
-        "root": "ea77dda767ee87b069689a65002d60d8720464f5f972e60eef0dceccb275e18e",
+        "root": "a9cf332a706846fc1ba31eb7b288be5384a35c0a441e056c9f8d4174c4012e4a",
         "assets": [
           [
             "index.html",
-            525380,
-            "3d6d7922897e08f65d2c501282f47b03c4d26b0fdf6862bd7ddfb8ed2bafaad4"
+            527816,
+            "14bc8cd607609047104438386793eb314093859de977e4859d8975424d54c108"
           ],
           [
             "MODERATION_GUIDELINES.md",
@@ -58,10 +58,10 @@
     "404.html": "7a75052980ff6b3d97239739e1c8b99e4a7956d0e0af1ba64f08c5ef3b902031",
     "service.js": "74962b90b547cfc3e256af8d23cc0f7a9d28db283cbcf010b78be2d9f4080ebe",
     "worker.js": "135163b7f89d9d8bc954b53aaef83d65ed006ca164f6f71d0032c86531d9b422",
-    "weeb_3_bg.wasm": "c44a73141be20912c7bb3256ce095e8eb44d8891986dbe76b67b87cd22c4ca58",
+    "weeb_3_bg.wasm": "92b8c24526f48b3e09d4dd477ba09bb0617dafb75b0bd36acab9224e41bee0f3",
     "weeb_3.js": "0919bba24594219ceecf40f14ff48a388c4ee35df8c50bbfd25c5088773f510b",
     "snippets/web3-0742d85b024bb6f5/inline0.js": "e0bb201521f4b8f1376499755278783ad46f4cc7a86bc803fef2dc5b6d264ba9",
-    "snippets/weeb_3-03f860286800ffdb/src/moderator_host.js": "1e68c7b4a857dec604904d08c6222de6862e38a522a5a58328b0292e48508305",
+    "snippets/weeb_3-03f860286800ffdb/src/moderator_host.js": "a82961d2af0382812ff3c9edc3edb797a05bb6c95ce69fd8bb7f2cc4e4508e21",
     "snippets/weeb_3-03f860286800ffdb/static/hls_loader.js": "7bfa3a1709a468b88171a801a0624b517d6767e998e096eec885b9640b7ca468",
     "vendor/hls.mjs": "07ff339cfb1638fcfdba140c98f1de8561968c940fb2d562ce7cea750982b099",
     "vendor/HLS-LICENSE.txt": "ca8773cf798c7ed997d4dd7c8e23c348699f8d5b7462636694cc14de6cda12db",
